@@ -725,7 +725,6 @@ export default function ParticipantSignPage() {
   );
   const canSaveDraft =
     !!sharedData &&
-    ['sent', 'in_progress'].includes(sharedData.routing_status) &&
     ['signer', 'reviewer'].includes(sharedData.me.role) &&
     !isCompleted &&
     !participantInactive &&
@@ -733,9 +732,9 @@ export default function ParticipantSignPage() {
   const canSubmit =
     !!sharedData?.me.is_my_turn &&
     ['signer', 'reviewer'].includes(sharedData.me.role) &&
-    ['sent', 'in_progress'].includes(sharedData.routing_status) &&
     !isCompleted &&
-    !participantInactive;
+    !participantInactive &&
+    !workflowClosed;
   const saveUnavailableReason = !sharedData
     ? 'Participant access is still loading.'
     : workflowClosed
@@ -744,7 +743,7 @@ export default function ParticipantSignPage() {
         ? 'Your part of this signing request is already complete or inactive.'
         : !['signer', 'reviewer'].includes(sharedData.me.role)
           ? 'This invitation is view-only.'
-          : 'The sender must activate this signing request before progress can be saved.';
+          : 'This invitation is not available for progress changes.';
   const draftSaveLabel =
     draftStatus === 'dirty' ? 'Unsaved changes' :
     draftStatus === 'saving' ? 'Saving progress…' :
@@ -827,13 +826,11 @@ export default function ParticipantSignPage() {
                 ? 'This signing request is closed and can no longer accept signatures.'
               : participantInactive
                 ? 'This invitation is no longer active. Contact the sender if you need access.'
-              : sharedData.routing_status === 'draft'
-                ? 'The sender has not started this signing request yet. Ask them to activate it before signing.'
-                : sharedData.me.role === 'viewer'
+              : sharedData.me.role === 'viewer'
                   ? 'This invitation is view-only. Contact the sender if you need to sign.'
                   : sharedData.routing_mode === 'sequential'
                     ? 'This is a sequential signing request. You can save your progress now and submit when it is your turn.'
-                  : 'You cannot submit this signing request yet. You can save your progress and contact the sender if your turn should be active.'}
+                  : 'You can save your progress now. Contact the sender if you believe your invitation should allow signing.'}
           </span>
         </div>
       )}
