@@ -26,6 +26,10 @@ import {
   CheckCircle2,
   Save,
   Layers,
+  Cloud,
+  CloudOff,
+  Loader2,
+  MoveDiagonal2,
 } from 'lucide-react';
 import axios from 'axios';
 import { toast } from 'sonner';
@@ -41,7 +45,12 @@ import { Spinner } from '@/components/ui/Spinner';
 import { Sheet } from '@/components/ui/Sheet';
 import { PageHeader } from '@/components/layout/PageHeader';
 import { cn } from '@/lib/cn';
-import type { Placement, PlacementKind } from '@/types';
+import type {
+  Placement,
+  PlacementKind,
+  SegmentData,
+  SegmentRegistryEntry,
+} from '@/types';
 
 import 'react-pdf/dist/Page/AnnotationLayer.css';
 import 'react-pdf/dist/Page/TextLayer.css';
@@ -68,12 +77,20 @@ interface SigningTarget {
 interface SharedDocData {
   document_id: string;
   original_file_name: string;
+  routing_status: 'draft' | 'sent' | 'in_progress' | 'completed' | 'declined' | 'expired' | 'voided';
+  routing_mode: 'parallel' | 'sequential';
   me: {
     id: string;
     role: string;
+    status: string;
     is_my_turn: boolean;
   };
   my_targets: SigningTarget[];
+}
+
+interface ParticipantSigningDraft {
+  placements: Placement[];
+  saved_at: string | null;
 }
 
 interface AnchoredCommentDto {
@@ -143,6 +160,76 @@ function targetToPlacement(t: SigningTarget): Placement {
   };
 }
 
+function normaliseLabel(value: string) {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function findVaultMatch(
+  label: string | null,
+  segments: SegmentData[] | undefined,
+  schema: SegmentRegistryEntry[] | undefined,
+) {
+  if (!label || !segments || !schema) return null;
+  const needle = normaliseLabel(label);
+  if (!needle) return null;
+
+  const fields = segments.flatMap((segment) => {
+    const segmentSchema = schema.find((entry) => entry.segment === segment.segment);
+    return Object.entries(segment.fields).map(([name, field]) => ({
+      name,
+      label: segmentSchema?.fields.find((entry) => entry.name === name)?.label ?? name,
+      value: field.value,
+    }));
+  });
+  const usable = fields.filter((field) => field.value?.trim());
+  const exact = usable.find(
+    (field) => normaliseLabel(field.name) === needle || normaliseLabel(field.label) === needle,
+  );
+  if (exact) return exact;
+
+  const direct = usable
+    .filter(({ name, label: fieldLabel }) => {
+      const normalizedName = normaliseLabel(name);
+      const normalizedLabel = normaliseLabel(fieldLabel);
+      return (
+        (normalizedName.length > 4 && needle.includes(normalizedName)) ||
+        (normalizedLabel.length > 4 && needle.includes(normalizedLabel))
+      );
+    })
+    .sort((a, b) => Math.max(b.name.length, b.label.length) - Math.max(a.name.length, a.label.length))[0];
+  if (direct) return direct;
+
+  const commonField =
+    /\b(company|employer|organisation|organization)\b/.test(needle) ? 'company_name' :
+    /\b(email|e mail)\b/.test(needle) ? 'email' :
+    /\b(phone|mobile|telephone)\b/.test(needle) ? 'phone_number' :
+    /\b(address|residential)\b/.test(needle) ? 'street_address_line_1' :
+    /\b(full|legal|signer|employee|applicant|contractor)\s+name\b/.test(needle) || needle === 'name'
+      ? 'full_legal_name'
+      : null;
+  if (!commonField) return null;
+  return usable.find((field) => field.name === commonField) ?? null;
+}
+
+function targetToPlacementWithVault(
+  target: SigningTarget,
+  segments: SegmentData[] | undefined,
+  schema: SegmentRegistryEntry[] | undefined,
+): Placement {
+  const placement = targetToPlacement(target);
+  if (target.kind !== 'text' && target.kind !== 'initials') return placement;
+
+  const match = target.kind === 'initials'
+    ? findVaultMatch(target.label || 'initials', segments, schema) ??
+      findVaultMatch('full legal name', segments, schema)
+    : findVaultMatch(target.label, segments, schema);
+  if (!match) return placement;
+  const value = target.kind === 'initials' && match.name !== 'initials'
+    ? match.value.split(/\s+/).filter(Boolean).map((part) => part[0]).join('').slice(0, 5).toUpperCase()
+    : match.value;
+  return { ...placement, value, field_name: null };
+}
+
 function buildPlacement(
   item: DraggablePaletteItem,
   page: number,
@@ -177,6 +264,8 @@ export default function ParticipantSignPage() {
 
   const [placements, setPlacements] = useState<Placement[]>([]);
   const [hasLoadedTargets, setHasLoadedTargets] = useState(false);
+  const [draftStatus, setDraftStatus] = useState<'idle' | 'dirty' | 'saving' | 'saved' | 'error'>('idle');
+  const [lastDraftAt, setLastDraftAt] = useState<number | null>(null);
   const [paletteSearch, setPaletteSearch] = useState('');
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [numPages, setNumPages] = useState(0);
@@ -264,7 +353,7 @@ export default function ParticipantSignPage() {
   });
 
   // Load the shared doc info (my_targets + document name).
-  const { data: sharedData } = useQuery({
+  const { data: sharedData, refetch: refetchShared } = useQuery({
     queryKey: ['shared', inviteToken],
     enabled: !!inviteToken,
     queryFn: async () => {
@@ -274,13 +363,66 @@ export default function ParticipantSignPage() {
     retry: false,
   });
 
-  // Once sharedData loads, seed placements from my_targets (once only).
+  const draftQuery = useQuery({
+    queryKey: ['participant-signing-draft', id],
+    enabled: !!id && !!inviteToken,
+    queryFn: async () => {
+      const { data } = await api.get<ParticipantSigningDraft>(
+        `/documents/${id}/participant-draft`,
+      );
+      return data;
+    },
+    retry: false,
+  });
+
+  const vaultSegmentsQuery = useQuery({
+    queryKey: ['vault', 'segments'],
+    queryFn: async () => {
+      const { data } = await api.get<SegmentData[]>('/data-vault/segments');
+      return data;
+    },
+  });
+
+  const vaultSchemaQuery = useQuery({
+    queryKey: ['vault', 'schema'],
+    queryFn: async () => {
+      const { data } = await api.get<SegmentRegistryEntry[]>('/data-vault/schema');
+      return data;
+    },
+  });
+  const vaultSegments = vaultSegmentsQuery.data;
+  const vaultSchema = vaultSchemaQuery.data;
+
+  // Load an existing draft first, otherwise seed sender-assigned targets and
+  // prefill matching text fields from the participant's own vault.
   useEffect(() => {
-    if (!sharedData || hasLoadedTargets) return;
-    const initial = sharedData.my_targets.map(targetToPlacement);
-    setPlacements((current) => (current.length > 0 ? current : initial));
+    if (
+      !sharedData ||
+      hasLoadedTargets ||
+      !draftQuery.isFetched ||
+      !vaultSegmentsQuery.isFetched ||
+      !vaultSchemaQuery.isFetched
+    ) return;
+
+    const initial = draftQuery.data?.placements ?? sharedData.my_targets.map((target) =>
+      targetToPlacementWithVault(target, vaultSegments, vaultSchema),
+    );
+    setPlacements(initial);
+    if (draftQuery.data?.saved_at) {
+      setDraftStatus('saved');
+      setLastDraftAt(Date.parse(draftQuery.data.saved_at));
+    }
     setHasLoadedTargets(true);
-  }, [sharedData, hasLoadedTargets]);
+  }, [
+    sharedData,
+    hasLoadedTargets,
+    draftQuery.isFetched,
+    draftQuery.data,
+    vaultSegmentsQuery.isFetched,
+    vaultSchemaQuery.isFetched,
+    vaultSegments,
+    vaultSchema,
+  ]);
 
   // Fetch the document PDF via the shared token endpoint (participants don't
   // own the document so the owner-only /documents/:id/file route would 404).
@@ -339,20 +481,47 @@ export default function ParticipantSignPage() {
     staleTime: Infinity,
   });
 
-  // Palette items — placeholders only (no vault data needed for signing).
-  const paletteItems: DraggablePaletteItem[] = useMemo(() => [
-    { id: 'ph.text', label: 'Text', kind: 'text', value: '', icon: <TypeIcon className="h-3.5 w-3.5" />, width: 160, height: 18 },
-    { id: 'ph.number', label: 'Number', kind: 'number', value: '', icon: <Hash className="h-3.5 w-3.5" />, width: 80, height: 18 },
-    { id: 'ph.date', label: 'Date', kind: 'date', value: '', icon: <Calendar className="h-3.5 w-3.5" />, width: 100, height: 18 },
-    { id: 'ph.time', label: 'Time', kind: 'time', value: '', icon: <Clock className="h-3.5 w-3.5" />, width: 70, height: 18 },
-    { id: 'ph.signature', label: 'Signature', kind: 'signature', icon: <PenTool className="h-3.5 w-3.5" />, width: 180, height: 40 },
-    { id: 'ph.photo', label: 'Passport Photo', kind: 'photo', icon: <Camera className="h-3.5 w-3.5" />, width: 100, height: 130 },
-  ], []);
+  // Standard signing fields followed by the participant's saved vault values.
+  const paletteItems: DraggablePaletteItem[] = useMemo(() => {
+    const items: DraggablePaletteItem[] = [
+      { id: 'ph.text', label: 'Text', kind: 'text', value: '', icon: <TypeIcon className="h-3.5 w-3.5" />, width: 160, height: 18 },
+      { id: 'ph.number', label: 'Number', kind: 'number', value: '', icon: <Hash className="h-3.5 w-3.5" />, width: 80, height: 18 },
+      { id: 'ph.date', label: 'Date', kind: 'date', value: '', icon: <Calendar className="h-3.5 w-3.5" />, width: 100, height: 18 },
+      { id: 'ph.time', label: 'Time', kind: 'time', value: '', icon: <Clock className="h-3.5 w-3.5" />, width: 70, height: 18 },
+      { id: 'ph.signature', label: 'Signature', kind: 'signature', icon: <PenTool className="h-3.5 w-3.5" />, width: 180, height: 40 },
+      { id: 'ph.photo', label: 'Passport Photo', kind: 'photo', icon: <Camera className="h-3.5 w-3.5" />, width: 100, height: 130 },
+    ];
+
+    if (vaultSegments && vaultSchema) {
+      for (const segment of vaultSegments) {
+        const segmentSchema = vaultSchema.find((entry) => entry.segment === segment.segment);
+        for (const [fieldName, field] of Object.entries(segment.fields)) {
+          if (!field.value?.trim()) continue;
+          const fieldSchema = segmentSchema?.fields.find((entry) => entry.name === fieldName);
+          items.push({
+            id: `${segment.segment}.${fieldName}`,
+            label: fieldSchema?.label || fieldName.replace(/_/g, ' '),
+            kind: 'text',
+            value: field.value,
+            field_name: fieldName,
+            icon: <TypeIcon className="h-3.5 w-3.5" />,
+            width: 160,
+            height: 18,
+          });
+        }
+      }
+    }
+    return items;
+  }, [vaultSegments, vaultSchema]);
 
   const filteredPalette = useMemo(() => {
     const q = paletteSearch.trim().toLowerCase();
     if (!q) return paletteItems;
-    return paletteItems.filter((it) => it.label.toLowerCase().includes(q));
+    return paletteItems.filter((it) =>
+      it.label.toLowerCase().includes(q) ||
+      (it.value ?? '').toLowerCase().includes(q) ||
+      (it.field_name ?? '').toLowerCase().includes(q),
+    );
   }, [paletteItems, paletteSearch]);
 
   // Submit signature.
@@ -370,9 +539,78 @@ export default function ParticipantSignPage() {
       navigate('/dashboard');
     },
     onError: (err: any) => {
+      // The workflow may have advanced while this page was open. Refresh the
+      // participant state so the turn message and submit button stay accurate.
+      void refetchShared();
       toast.error(err?.response?.data?.detail || 'Submit failed');
     },
   });
+
+  const placementsRef = useRef(placements);
+  const draftStatusRef = useRef(draftStatus);
+  const skipNextAutosaveRef = useRef(true);
+
+  useEffect(() => {
+    placementsRef.current = placements;
+  }, [placements]);
+  useEffect(() => {
+    draftStatusRef.current = draftStatus;
+  }, [draftStatus]);
+
+  const saveDraft = useMutation({
+    mutationFn: async (nextPlacements: Placement[]) => {
+      const { data } = await api.put<ParticipantSigningDraft>(
+        `/documents/${id}/participant-draft`,
+        { placements: nextPlacements },
+      );
+      return data;
+    },
+    onMutate: () => setDraftStatus('saving'),
+    onSuccess: (data) => {
+      setDraftStatus('saved');
+      setLastDraftAt(data.saved_at ? Date.parse(data.saved_at) : null);
+    },
+    onError: () => setDraftStatus('error'),
+  });
+
+  // Save on changes and offer an explicit Save progress action in the header.
+  useEffect(() => {
+    if (!hasLoadedTargets || !id || submitSign.isPending) return;
+    if (skipNextAutosaveRef.current) {
+      skipNextAutosaveRef.current = false;
+      return;
+    }
+    if (sharedData?.routing_status === 'completed' || sharedData?.routing_status === 'declined' || sharedData?.routing_status === 'expired' || sharedData?.routing_status === 'voided') return;
+
+    setDraftStatus('dirty');
+    const timer = window.setTimeout(() => saveDraft.mutate(placements), 900);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [placements, hasLoadedTargets, id, sharedData?.routing_status, submitSign.isPending]);
+
+  useEffect(() => {
+    if (!id) return;
+    const onBeforeUnload = () => {
+      if (draftStatusRef.current !== 'dirty' && draftStatusRef.current !== 'saving') return;
+      const tokenRaw = localStorage.getItem('access_token') || '';
+      const accessToken = tokenRaw.replace(/^"|"$/g, '');
+      try {
+        void fetch(`${API_BASE}/documents/${id}/participant-draft`, {
+          method: 'PUT',
+          keepalive: true,
+          headers: {
+            'Content-Type': 'application/json',
+            ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+          },
+          body: JSON.stringify({ placements: placementsRef.current }),
+        });
+      } catch {
+        // The debounced save normally finishes before this fallback is needed.
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [id]);
 
   // Drag state.
   const dragSourceRef = useRef<
@@ -440,13 +678,63 @@ export default function ParticipantSignPage() {
     setPlacements((prev) => prev.map((p, i) => (i === idx ? { ...p, ...changes } : p)));
   }
 
+  async function saveProgress() {
+    try {
+      await saveDraft.mutateAsync(placements);
+      toast.success('Progress saved. You can continue later.');
+    } catch {
+      toast.error('Could not save your progress. Check your connection and try again.');
+    }
+  }
+
+  const isCompleted = ['signed', 'approved'].includes(
+    sharedData?.me.status ?? '',
+  );
+  const participantInactive = ['declined', 'revoked'].includes(sharedData?.me.status ?? '');
+  const canSubmit =
+    !!sharedData?.me.is_my_turn &&
+    ['signer', 'reviewer'].includes(sharedData.me.role) &&
+    !isCompleted &&
+    !participantInactive;
+  const workflowClosed = ['completed', 'declined', 'expired', 'voided'].includes(
+    sharedData?.routing_status ?? '',
+  );
+  const draftSaveLabel =
+    draftStatus === 'dirty' ? 'Unsaved changes' :
+    draftStatus === 'saving' ? 'Saving progress…' :
+    draftStatus === 'error' ? 'Save failed' :
+    lastDraftAt ? `Saved ${new Date(lastDraftAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` :
+    'Progress saves automatically';
+
   return (
     <div>
       <PageHeader
         title="Sign document"
         description="Review and complete the required fields, then submit your signature."
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <span
+              className={cn(
+                'hidden sm:inline-flex items-center gap-1.5 text-xs',
+                draftStatus === 'error' ? 'text-danger' : 'text-fg-muted',
+              )}
+              aria-live="polite"
+            >
+              {draftStatus === 'saving' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> :
+                draftStatus === 'error' ? <CloudOff className="h-3.5 w-3.5" /> :
+                <Cloud className="h-3.5 w-3.5" />}
+              {draftSaveLabel}
+            </span>
+            <Button
+              variant="outline"
+              onClick={saveProgress}
+              loading={saveDraft.isPending}
+              disabled={!hasLoadedTargets || workflowClosed || isCompleted || participantInactive || saveDraft.isPending || submitSign.isPending}
+              title="Save your signing progress and continue later"
+            >
+              <Save className="h-4 w-4" />
+              Save progress
+            </Button>
             <Button
               variant={commentMode ? 'primary' : 'outline'}
               onClick={() => {
@@ -462,14 +750,42 @@ export default function ParticipantSignPage() {
             <Button
               onClick={() => submitSign.mutate()}
               loading={submitSign.isPending}
-              disabled={placements.length === 0}
+              disabled={!canSubmit || placements.length === 0 || submitSign.isPending || saveDraft.isPending}
+              title={!canSubmit ? 'You can submit when it is your turn to sign.' : undefined}
             >
-              <Save className="h-4 w-4" />
+              <PenTool className="h-4 w-4" />
               Submit signature
             </Button>
           </div>
         }
       />
+
+      {sharedData && !canSubmit && (
+        <div
+          role="status"
+          className={cn(
+            'mb-5 flex items-start gap-3 rounded-xl border px-4 py-3 text-sm',
+            isCompleted || workflowClosed
+              ? 'border-border bg-bg-elevated text-fg-muted'
+              : 'border-brand-500/30 bg-brand-500/5 text-fg',
+          )}
+        >
+          <Clock className="h-4 w-4 mt-0.5 shrink-0 text-brand-400" aria-hidden="true" />
+          <span>
+            {isCompleted
+              ? 'You have already completed your part of this signing request.'
+              : workflowClosed
+                ? 'This signing request is closed and can no longer accept signatures.'
+              : participantInactive
+                ? 'This invitation is no longer active. Contact the sender if you need access.'
+                : sharedData.me.role === 'viewer'
+                  ? 'This invitation is view-only. Contact the sender if you need to sign.'
+                  : sharedData.routing_mode === 'sequential'
+                    ? 'This is a sequential signing request. You can save your progress now and submit when it is your turn.'
+                    : 'You cannot submit this signing request right now. Refresh the page or contact the sender.'}
+          </span>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-[1fr_320px] gap-6">
         <Card className="overflow-hidden" onClick={() => setSelectedIdx(null)}>
@@ -511,6 +827,7 @@ export default function ParticipantSignPage() {
                       }}
                       onPlacementValueChange={updatePlacementValue}
                       onPlacementClick={setSelectedIdx}
+                      onPlacementResize={(idx, changes) => updatePlacement(idx, changes)}
                       selectedIdx={selectedIdx}
                       commentMode={commentMode}
                       anchoredComments={anchoredComments?.filter((c) => c.page === i) ?? []}
@@ -547,6 +864,8 @@ export default function ParticipantSignPage() {
               armedItem={armedItem}
               defaults={defaults}
               preAssignedCount={sharedData?.my_targets.length ?? 0}
+              savedFieldCount={paletteItems.filter((item) => item.field_name).length}
+              vaultLoadFailed={vaultSegmentsQuery.isError || vaultSchemaQuery.isError}
               panelTitle="Signing fields"
               onPaletteSearch={setPaletteSearch}
               onArm={(it) => setArmedItem((cur) => (cur?.id === it.id ? null : it))}
@@ -595,6 +914,8 @@ export default function ParticipantSignPage() {
           armedItem={armedItem}
           defaults={defaults}
           preAssignedCount={sharedData?.my_targets.length ?? 0}
+          savedFieldCount={paletteItems.filter((item) => item.field_name).length}
+          vaultLoadFailed={vaultSegmentsQuery.isError || vaultSchemaQuery.isError}
           panelTitle="Signing fields"
           onPaletteSearch={setPaletteSearch}
           onArm={(it) => { setArmedItem((cur) => (cur?.id === it.id ? null : it)); setSheetOpen(false); }}
@@ -623,6 +944,8 @@ interface PalettePanelProps {
   armedItem: DraggablePaletteItem | null;
   defaults: { font_family: string; fontsize: number; bold: boolean; italic: boolean; color: string };
   preAssignedCount?: number;
+  savedFieldCount?: number;
+  vaultLoadFailed?: boolean;
   panelTitle?: string;
   onPaletteSearch: (v: string) => void;
   onArm: (it: DraggablePaletteItem) => void;
@@ -642,6 +965,8 @@ function PalettePanel({
   armedItem,
   defaults,
   preAssignedCount = 0,
+  savedFieldCount = 0,
+  vaultLoadFailed = false,
   panelTitle = 'Fields',
   onPaletteSearch,
   onArm,
@@ -698,42 +1023,57 @@ function PalettePanel({
           className="pl-8 h-8 text-sm"
         />
       </div>
+      {vaultLoadFailed ? (
+        <p className="mb-3 rounded-lg border border-warning/30 bg-warning/5 px-3 py-2 text-xs text-fg-muted" role="status">
+          Your saved data could not be loaded. Reload this page to try again.
+        </p>
+      ) : savedFieldCount === 0 ? (
+        <p className="mb-3 rounded-lg border border-border bg-bg-inset px-3 py-2 text-xs text-fg-muted">
+          No saved vault data yet. Add it in Data Vault to fill fields here.
+        </p>
+      ) : null}
       <div className="space-y-1 pr-1">
-        {filteredPalette.map((it) => {
+        {filteredPalette.map((it, itemIndex) => {
           const isThisArmed = armedItem !== null && armedItem.id === it.id;
           return (
-            <div
-              key={it.id}
-              draggable
-              onClick={() => onArm(it)}
-              onDragStart={(e) => {
-                e.dataTransfer.effectAllowed = 'copyMove';
-                e.dataTransfer.setData('text/plain', it.id);
-                onPaletteDragStart(it);
-              }}
-              onDragEnd={onPaletteDragEnd}
-              className={cn(
-                'group p-2 rounded-lg border bg-bg-inset cursor-pointer transition',
-                isThisArmed
-                  ? 'border-brand-500/60 bg-gradient-brand-soft ring-2 ring-brand-500/30'
-                  : 'border-border hover:border-brand-500/40 hover:bg-bg-elevated',
+            <div key={it.id}>
+              {it.field_name && !filteredPalette[itemIndex - 1]?.field_name && (
+                <p className="px-1 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                  Your saved data
+                </p>
               )}
-            >
-              <div className="flex items-center gap-2">
-                <div className="h-6 w-6 rounded-md bg-bg-elevated grid place-items-center text-fg-muted shrink-0">
-                  {it.icon ?? <TypeIcon className="h-3.5 w-3.5" />}
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="text-sm font-medium text-fg truncate">{it.label}</div>
-                  {it.value && (
-                    <div className="text-xs text-fg-muted truncate">{it.value}</div>
+              <div
+                draggable
+                onClick={() => onArm(it)}
+                onDragStart={(e) => {
+                  e.dataTransfer.effectAllowed = 'copy';
+                  e.dataTransfer.setData('text/plain', it.id);
+                  onPaletteDragStart(it);
+                }}
+                onDragEnd={onPaletteDragEnd}
+                className={cn(
+                  'group p-2 rounded-lg border bg-bg-inset cursor-pointer transition',
+                  isThisArmed
+                    ? 'border-brand-500/60 bg-gradient-brand-soft ring-2 ring-brand-500/30'
+                    : 'border-border hover:border-brand-500/40 hover:bg-bg-elevated',
+                )}
+              >
+                <div className="flex items-center gap-2">
+                  <div className="h-6 w-6 rounded-md bg-bg-elevated grid place-items-center text-fg-muted shrink-0">
+                    {it.icon ?? <TypeIcon className="h-3.5 w-3.5" />}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-medium text-fg truncate">{it.label}</div>
+                    {it.value && (
+                      <div className="text-xs text-fg-muted truncate" title={it.value}>{it.value}</div>
+                    )}
+                  </div>
+                  {isThisArmed && (
+                    <span className="text-[10px] uppercase tracking-wider text-brand-400 font-semibold shrink-0">
+                      armed
+                    </span>
                   )}
                 </div>
-                {isThisArmed && (
-                  <span className="text-[10px] uppercase tracking-wider text-brand-400 font-semibold shrink-0">
-                    armed
-                  </span>
-                )}
               </div>
             </div>
           );
@@ -780,10 +1120,42 @@ function FontControlsPanel({
       </div>
 
       {!isText ? (
-        <p className="text-xs text-fg-muted p-3 rounded-xl bg-bg-inset border border-border">
-          Image placements use your default {p.kind}. Manage them on the
-          Signatures / Passport Photo pages.
-        </p>
+        <div className="space-y-3">
+          <p className="text-xs text-fg-muted p-3 rounded-xl bg-bg-inset border border-border">
+            Image placements use your saved {p.kind}. Drag the corner handle or enter a size below.
+          </p>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="placement-width" className="block text-xs font-medium text-fg-muted mb-1">
+                Width (pt)
+              </label>
+              <input
+                id="placement-width"
+                type="number"
+                min={36}
+                max={1000}
+                value={Math.round(p.width ?? 160)}
+                onChange={(e) => onChange({ width: Math.min(1000, Math.max(36, Number(e.target.value) || 36)) })}
+                className="w-full h-9 px-2 rounded-lg border border-border bg-bg-elevated text-sm text-fg"
+              />
+            </div>
+            <div>
+              <label htmlFor="placement-height" className="block text-xs font-medium text-fg-muted mb-1">
+                Height (pt)
+              </label>
+              <input
+                id="placement-height"
+                type="number"
+                min={18}
+                max={500}
+                value={Math.round(p.height ?? 24)}
+                onChange={(e) => onChange({ height: Math.min(500, Math.max(18, Number(e.target.value) || 18)) })}
+                className="w-full h-9 px-2 rounded-lg border border-border bg-bg-elevated text-sm text-fg"
+              />
+            </div>
+          </div>
+          <p className="text-[11px] text-fg-subtle">Use the resize handle on the selected field for direct adjustment.</p>
+        </div>
       ) : (
         <div className="space-y-4">
           <div>
@@ -1060,6 +1432,7 @@ interface PdfPageWithOverlayProps {
   onPlacementDelete: (idx: number) => void;
   onPlacementValueChange: (idx: number, value: string) => void;
   onPlacementClick: (idx: number) => void;
+  onPlacementResize: (idx: number, changes: Partial<Placement>) => void;
   commentMode: boolean;
   anchoredComments: AnchoredCommentDto[];
   pendingComment: { page: number; x: number; y: number } | null;
@@ -1083,6 +1456,7 @@ function PdfPageWithOverlay({
   onPlacementDelete,
   onPlacementValueChange,
   onPlacementClick,
+  onPlacementResize,
   commentMode,
   anchoredComments,
   pendingComment,
@@ -1133,12 +1507,7 @@ function PdfPageWithOverlay({
           const top = p.y * ratio;
           const w = (p.width ?? 160) * ratio;
           const h = (p.height ?? 18) * ratio;
-          const isEditable = !p.field_name && (
-            p.kind === 'text' ||
-            p.kind === 'number' ||
-            p.kind === 'date' ||
-            p.kind === 'time'
-          );
+          const isEditable = ['text', 'number', 'date', 'time', 'initials'].includes(p.kind);
           return (
             <OverlayBox
               key={idx}
@@ -1148,6 +1517,7 @@ function PdfPageWithOverlay({
               top={top}
               width={w}
               height={h}
+              scale={ratio}
               isEditable={isEditable}
               isSelected={selectedIdx === idx}
               defaultSigUrl={defaultSigUrl}
@@ -1157,6 +1527,7 @@ function PdfPageWithOverlay({
               onDelete={() => onPlacementDelete(idx)}
               onValueChange={(v) => onPlacementValueChange(idx, v)}
               onClick={() => onPlacementClick(idx)}
+              onResize={(changes) => onPlacementResize(idx, changes)}
             />
           );
         })}
@@ -1202,6 +1573,7 @@ function OverlayBox({
   top,
   width,
   height,
+  scale,
   isEditable,
   isSelected,
   defaultSigUrl,
@@ -1211,6 +1583,7 @@ function OverlayBox({
   onDelete,
   onValueChange,
   onClick,
+  onResize,
 }: {
   placement: Placement;
   idx: number;
@@ -1218,6 +1591,7 @@ function OverlayBox({
   top: number;
   width: number;
   height: number;
+  scale: number;
   isEditable: boolean;
   isSelected: boolean;
   defaultSigUrl: string | null;
@@ -1227,6 +1601,7 @@ function OverlayBox({
   onDelete: () => void;
   onValueChange: (v: string) => void;
   onClick: () => void;
+  onResize: (changes: Partial<Placement>) => void;
 }) {
   const isImageKind = p.kind === 'signature' || p.kind === 'photo';
   const previewUrl =
@@ -1239,6 +1614,51 @@ function OverlayBox({
     : p.kind === 'date' ? 'date'
     : p.kind === 'time' ? 'time'
     : 'text';
+
+  const resizeStartRef = useRef<{
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  function handleResizeStart(e: React.PointerEvent<HTMLButtonElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    resizeStartRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      width: p.width ?? 160,
+      height: p.height ?? 24,
+    };
+  }
+
+  function handleResizeMove(e: React.PointerEvent<HTMLButtonElement>) {
+    const start = resizeStartRef.current;
+    if (!start) return;
+    e.preventDefault();
+    e.stopPropagation();
+    onResize({
+      width: Math.min(1000, Math.max(36, Math.round(start.width + (e.clientX - start.x) / scale))),
+      height: Math.min(500, Math.max(18, Math.round(start.height + (e.clientY - start.y) / scale))),
+    });
+  }
+
+  function handleResizeKeyDown(e: React.KeyboardEvent<HTMLButtonElement>) {
+    if (!isImageKind) return;
+    const step = e.shiftKey ? 12 : 4;
+    const changes: Partial<Placement> = {};
+    if (e.key === 'ArrowRight') changes.width = Math.min(1000, (p.width ?? 160) + step);
+    if (e.key === 'ArrowLeft') changes.width = Math.max(36, (p.width ?? 160) - step);
+    if (e.key === 'ArrowDown') changes.height = Math.min(500, (p.height ?? 24) + step);
+    if (e.key === 'ArrowUp') changes.height = Math.max(18, (p.height ?? 24) - step);
+    if (Object.keys(changes).length) {
+      e.preventDefault();
+      e.stopPropagation();
+      onResize(changes);
+    }
+  }
 
   return (
     <div
@@ -1264,12 +1684,12 @@ function OverlayBox({
       className={cn(
         'group rounded-sm cursor-move flex items-center',
         isSelected
-          ? 'border border-brand-500 bg-brand-50/30 dark:bg-brand-500/10'
+          ? 'border border-brand-500 ring-1 ring-brand-500/30'
           : cn(
               'border border-transparent hover:border-dashed',
               isImageKind
                 ? 'hover:border-fg-muted/70'
-                : 'hover:border-fg-subtle/70 hover:bg-bg-base/60',
+                : 'hover:border-fg-subtle/70',
               'focus-within:border-dashed focus-within:border-brand-400/70',
             ),
       )}
@@ -1296,7 +1716,7 @@ function OverlayBox({
               src={previewUrl}
               alt="Signature"
               draggable={false}
-              className="w-full h-full object-contain pointer-events-none select-none"
+              className="w-full h-full object-contain pointer-events-none select-none mix-blend-multiply"
             />
           ) : (
             <span className="text-danger italic">No signature saved</span>
@@ -1314,14 +1734,16 @@ function OverlayBox({
             <span className="text-danger italic">No photo saved</span>
           )
         )}
-        {p.kind === 'initials' && <span>{p.value || 'Initials'}</span>}
-        {!isImageKind && p.kind !== 'initials' && (
+        {!isImageKind && (
           isEditable ? (
             <input
               type={inputType}
               value={p.value ?? ''}
               onChange={(e) => onValueChange(e.target.value)}
-              onClick={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onClick();
+              }}
               onMouseDown={(e) => e.stopPropagation()}
               size={Math.max((p.value?.length ?? 0) || (p.kind.length + 2), 4)}
               className="bg-transparent outline-none w-auto"
@@ -1350,6 +1772,24 @@ function OverlayBox({
       >
         <X className="h-2.5 w-2.5" />
       </button>
+      {isSelected && isImageKind && (
+        <button
+          type="button"
+          aria-label={`Resize ${p.kind} field`}
+          title="Drag to resize. Use arrow keys for precise adjustments."
+          onPointerDown={handleResizeStart}
+          onPointerMove={handleResizeMove}
+          onPointerUp={() => { resizeStartRef.current = null; }}
+          onPointerCancel={() => { resizeStartRef.current = null; }}
+          onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={handleResizeKeyDown}
+          draggable={false}
+          className="absolute -right-3 -bottom-3 z-20 h-7 w-7 rounded-md border border-white bg-brand-500 text-white shadow-sm grid place-items-center cursor-nwse-resize touch-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-400"
+        >
+          <MoveDiagonal2 className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      )}
     </div>
   );
 }
