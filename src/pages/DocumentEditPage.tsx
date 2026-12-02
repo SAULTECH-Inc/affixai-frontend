@@ -1569,12 +1569,12 @@ function OverlayBox({
         // Selected ⇒ solid brand outline always visible.
         // Otherwise: invisible by default, dashed gray on hover/focus.
         isSelected
-          ? 'border border-brand-500 bg-brand-50/30 dark:bg-brand-500/10'
+          ? 'border border-brand-500 ring-1 ring-brand-500/30'
           : cn(
               'border border-transparent hover:border-dashed',
               isImageKind
                 ? 'hover:border-fg-muted/70'
-                : 'hover:border-fg-subtle/70 hover:bg-bg-base/60',
+                : 'hover:border-fg-subtle/70',
               'focus-within:border-dashed focus-within:border-brand-400/70',
             ),
       )}
@@ -1603,7 +1603,7 @@ function OverlayBox({
               src={previewUrl}
               alt="Signature"
               draggable={false}
-              className="w-full h-full object-contain pointer-events-none select-none"
+              className="w-full h-full object-contain pointer-events-none select-none mix-blend-multiply"
             />
           ) : (
             <span className="text-danger italic">No signature saved</span>
