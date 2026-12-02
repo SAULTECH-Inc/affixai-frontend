@@ -29,7 +29,6 @@ import {
   Cloud,
   CloudOff,
   Loader2,
-  MoveDiagonal2,
 } from 'lucide-react';
 import axios from 'axios';
 import { toast } from 'sonner';
@@ -162,6 +161,22 @@ function targetToPlacement(t: SigningTarget): Placement {
 
 function normaliseLabel(value: string) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function participantDraftErrorMessage(err: any) {
+  const status = err?.response?.status;
+  const detail = err?.response?.data?.detail;
+  if (status === 404) {
+    return 'The progress-saving service was not found. Refresh the page and try again.';
+  }
+  if (status >= 500) {
+    return 'The server could not save your progress. Try again in a moment.';
+  }
+  if (typeof detail === 'string' && detail.length <= 200) return detail;
+  if (err?.message === 'Network Error') {
+    return 'Could not reach the server. Check your connection and try again.';
+  }
+  return 'Could not save your progress. Please try again.';
 }
 
 function findVaultMatch(
@@ -549,6 +564,7 @@ export default function ParticipantSignPage() {
   const placementsRef = useRef(placements);
   const draftStatusRef = useRef(draftStatus);
   const skipNextAutosaveRef = useRef(true);
+  const [draftError, setDraftError] = useState<string | null>(null);
 
   useEffect(() => {
     placementsRef.current = placements;
@@ -565,12 +581,19 @@ export default function ParticipantSignPage() {
       );
       return data;
     },
-    onMutate: () => setDraftStatus('saving'),
+    onMutate: () => {
+      setDraftError(null);
+      setDraftStatus('saving');
+    },
     onSuccess: (data) => {
+      setDraftError(null);
       setDraftStatus('saved');
       setLastDraftAt(data.saved_at ? Date.parse(data.saved_at) : null);
     },
-    onError: () => setDraftStatus('error'),
+    onError: (err: any) => {
+      setDraftError(participantDraftErrorMessage(err));
+      setDraftStatus('error');
+    },
   });
 
   // Save on changes and offer an explicit Save progress action in the header.
@@ -634,10 +657,12 @@ export default function ParticipantSignPage() {
     const yPdf = (e.clientY - rect.top - offset.y) * ratio;
     if (source.kind === 'palette') {
       setPlacements((prev) => [...prev, buildPlacement(source.item, page, xPdf, yPdf, defaults)]);
+      setSelectedIdx(placements.length);
     } else if (source.kind === 'existing') {
       setPlacements((prev) =>
         prev.map((p, i) => (i === source.idx ? { ...p, page, x: xPdf, y: yPdf } : p))
       );
+      setSelectedIdx(source.idx);
     }
     dragSourceRef.current = null;
   }
@@ -648,6 +673,7 @@ export default function ParticipantSignPage() {
     pdfPageWidth: number,
   ) {
     if (commentMode) {
+      e.stopPropagation();
       const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
       if (rect.width === 0) return;
       const ratio = pdfPageWidth / rect.width;
@@ -658,12 +684,15 @@ export default function ParticipantSignPage() {
       return;
     }
     if (!armedItem) return;
+    e.stopPropagation();
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     if (rect.width === 0) return;
     const ratio = pdfPageWidth / rect.width;
     const xPdf = (e.clientX - rect.left) * ratio;
     const yPdf = (e.clientY - rect.top) * ratio;
+    const nextIndex = placements.length;
     setPlacements((prev) => [...prev, buildPlacement(armedItem, page, xPdf, yPdf, defaults)]);
+    setSelectedIdx(nextIndex);
   }
 
   function deletePlacement(idx: number) {
@@ -682,8 +711,8 @@ export default function ParticipantSignPage() {
     try {
       await saveDraft.mutateAsync(placements);
       toast.success('Progress saved. You can continue later.');
-    } catch {
-      toast.error('Could not save your progress. Check your connection and try again.');
+    } catch (err: any) {
+      toast.error(participantDraftErrorMessage(err));
     }
   }
 
@@ -691,14 +720,31 @@ export default function ParticipantSignPage() {
     sharedData?.me.status ?? '',
   );
   const participantInactive = ['declined', 'revoked'].includes(sharedData?.me.status ?? '');
-  const canSubmit =
-    !!sharedData?.me.is_my_turn &&
-    ['signer', 'reviewer'].includes(sharedData.me.role) &&
-    !isCompleted &&
-    !participantInactive;
   const workflowClosed = ['completed', 'declined', 'expired', 'voided'].includes(
     sharedData?.routing_status ?? '',
   );
+  const canSaveDraft =
+    !!sharedData &&
+    ['sent', 'in_progress'].includes(sharedData.routing_status) &&
+    ['signer', 'reviewer'].includes(sharedData.me.role) &&
+    !isCompleted &&
+    !participantInactive &&
+    !workflowClosed;
+  const canSubmit =
+    !!sharedData?.me.is_my_turn &&
+    ['signer', 'reviewer'].includes(sharedData.me.role) &&
+    ['sent', 'in_progress'].includes(sharedData.routing_status) &&
+    !isCompleted &&
+    !participantInactive;
+  const saveUnavailableReason = !sharedData
+    ? 'Participant access is still loading.'
+    : workflowClosed
+      ? 'This signing request is closed.'
+      : isCompleted || participantInactive
+        ? 'Your part of this signing request is already complete or inactive.'
+        : !['signer', 'reviewer'].includes(sharedData.me.role)
+          ? 'This invitation is view-only.'
+          : 'The sender must activate this signing request before progress can be saved.';
   const draftSaveLabel =
     draftStatus === 'dirty' ? 'Unsaved changes' :
     draftStatus === 'saving' ? 'Saving progress…' :
@@ -718,6 +764,9 @@ export default function ParticipantSignPage() {
                 'hidden sm:inline-flex items-center gap-1.5 text-xs',
                 draftStatus === 'error' ? 'text-danger' : 'text-fg-muted',
               )}
+              role="status"
+              aria-label={draftStatus === 'error' ? `Save failed. ${draftError ?? ''}` : draftSaveLabel}
+              title={draftStatus === 'error' ? draftError ?? 'Progress could not be saved.' : undefined}
               aria-live="polite"
             >
               {draftStatus === 'saving' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> :
@@ -729,8 +778,8 @@ export default function ParticipantSignPage() {
               variant="outline"
               onClick={saveProgress}
               loading={saveDraft.isPending}
-              disabled={!hasLoadedTargets || workflowClosed || isCompleted || participantInactive || saveDraft.isPending || submitSign.isPending}
-              title="Save your signing progress and continue later"
+              disabled={!hasLoadedTargets || !canSaveDraft || saveDraft.isPending || submitSign.isPending}
+              title={canSaveDraft ? 'Save your signing progress and continue later' : saveUnavailableReason}
             >
               <Save className="h-4 w-4" />
               Save progress
@@ -778,11 +827,13 @@ export default function ParticipantSignPage() {
                 ? 'This signing request is closed and can no longer accept signatures.'
               : participantInactive
                 ? 'This invitation is no longer active. Contact the sender if you need access.'
+              : sharedData.routing_status === 'draft'
+                ? 'The sender has not started this signing request yet. Ask them to activate it before signing.'
                 : sharedData.me.role === 'viewer'
                   ? 'This invitation is view-only. Contact the sender if you need to sign.'
                   : sharedData.routing_mode === 'sequential'
                     ? 'This is a sequential signing request. You can save your progress now and submit when it is your turn.'
-                    : 'You cannot submit this signing request right now. Refresh the page or contact the sender.'}
+                  : 'You cannot submit this signing request yet. You can save your progress and contact the sender if your turn should be active.'}
           </span>
         </div>
       )}
@@ -854,8 +905,8 @@ export default function ParticipantSignPage() {
         </Card>
 
         {/* Desktop panel */}
-        <Card className="self-start hidden lg:block">
-          <CardContent>
+        <Card className="hidden self-start overflow-hidden lg:sticky lg:top-8 lg:flex lg:max-h-[calc(100dvh-8rem)] lg:flex-col">
+          <CardContent className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
             <PalettePanel
               selectedIdx={selectedIdx}
               placements={placements}
@@ -1615,20 +1666,27 @@ function OverlayBox({
     : p.kind === 'time' ? 'time'
     : 'text';
 
+  type ResizeCorner = 'nw' | 'ne' | 'sw' | 'se';
   const resizeStartRef = useRef<{
+    corner: ResizeCorner;
     x: number;
     y: number;
+    left: number;
+    top: number;
     width: number;
     height: number;
   } | null>(null);
 
-  function handleResizeStart(e: React.PointerEvent<HTMLButtonElement>) {
+  function handleResizeStart(e: React.PointerEvent<HTMLButtonElement>, corner: ResizeCorner) {
     e.preventDefault();
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
     resizeStartRef.current = {
+      corner,
       x: e.clientX,
       y: e.clientY,
+      left: p.x,
+      top: p.y,
       width: p.width ?? 160,
       height: p.height ?? 24,
     };
@@ -1639,30 +1697,76 @@ function OverlayBox({
     if (!start) return;
     e.preventDefault();
     e.stopPropagation();
+    const dx = (e.clientX - start.x) / scale;
+    const dy = (e.clientY - start.y) / scale;
+    const growsEast = start.corner.includes('e');
+    const growsSouth = start.corner.includes('s');
+    const widthFactor = 1 + (growsEast ? dx : -dx) / start.width;
+    const heightFactor = 1 + (growsSouth ? dy : -dy) / start.height;
+    const nextFactor = Math.abs(widthFactor - 1) >= Math.abs(heightFactor - 1)
+      ? widthFactor
+      : heightFactor;
+    const minFactor = Math.max(36 / start.width, 18 / start.height);
+    const maxFactor = Math.min(1000 / start.width, 500 / start.height);
+    const factor = Math.min(maxFactor, Math.max(minFactor, nextFactor));
+    const nextWidth = Math.round(start.width * factor);
+    const nextHeight = Math.round(start.height * factor);
     onResize({
-      width: Math.min(1000, Math.max(36, Math.round(start.width + (e.clientX - start.x) / scale))),
-      height: Math.min(500, Math.max(18, Math.round(start.height + (e.clientY - start.y) / scale))),
+      x: growsEast ? start.left : start.left + start.width - nextWidth,
+      y: growsSouth ? start.top : start.top + start.height - nextHeight,
+      width: nextWidth,
+      height: nextHeight,
     });
   }
 
-  function handleResizeKeyDown(e: React.KeyboardEvent<HTMLButtonElement>) {
+  function handleResizeKeyDown(e: React.KeyboardEvent<HTMLButtonElement>, corner: ResizeCorner) {
     if (!isImageKind) return;
     const step = e.shiftKey ? 12 : 4;
-    const changes: Partial<Placement> = {};
-    if (e.key === 'ArrowRight') changes.width = Math.min(1000, (p.width ?? 160) + step);
-    if (e.key === 'ArrowLeft') changes.width = Math.max(36, (p.width ?? 160) - step);
-    if (e.key === 'ArrowDown') changes.height = Math.min(500, (p.height ?? 24) + step);
-    if (e.key === 'ArrowUp') changes.height = Math.max(18, (p.height ?? 24) - step);
-    if (Object.keys(changes).length) {
-      e.preventDefault();
-      e.stopPropagation();
-      onResize(changes);
-    }
+    const startWidth = p.width ?? 160;
+    const startHeight = p.height ?? 24;
+    const growsEast = corner.includes('e');
+    const growsSouth = corner.includes('s');
+    let factor: number | null = null;
+    if (e.key === 'ArrowRight') factor = 1 + (growsEast ? step : -step) / startWidth;
+    if (e.key === 'ArrowLeft') factor = 1 + (growsEast ? -step : step) / startWidth;
+    if (e.key === 'ArrowDown') factor = 1 + (growsSouth ? step : -step) / startHeight;
+    if (e.key === 'ArrowUp') factor = 1 + (growsSouth ? -step : step) / startHeight;
+    if (factor === null) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+    const minFactor = Math.max(36 / startWidth, 18 / startHeight);
+    const maxFactor = Math.min(1000 / startWidth, 500 / startHeight);
+    const nextFactor = Math.min(maxFactor, Math.max(minFactor, factor));
+    const nextWidth = Math.round(startWidth * nextFactor);
+    const nextHeight = Math.round(startHeight * nextFactor);
+    onResize({
+      x: growsEast ? p.x : p.x + startWidth - nextWidth,
+      y: growsSouth ? p.y : p.y + startHeight - nextHeight,
+      width: nextWidth,
+      height: nextHeight,
+    });
   }
+
+  const resizeCorners: { corner: ResizeCorner; position: string; cursor: string; label: string }[] = [
+    { corner: 'nw', position: '-left-3 -top-3', cursor: 'cursor-nwse-resize', label: 'top left' },
+    { corner: 'ne', position: '-right-3 -top-3', cursor: 'cursor-nesw-resize', label: 'top right' },
+    { corner: 'sw', position: '-left-3 -bottom-3', cursor: 'cursor-nesw-resize', label: 'bottom left' },
+    { corner: 'se', position: '-right-3 -bottom-3', cursor: 'cursor-nwse-resize', label: 'bottom right' },
+  ];
 
   return (
     <div
       draggable
+      role="group"
+      tabIndex={isImageKind ? 0 : undefined}
+      aria-label={`${p.kind} field${isSelected ? ', selected' : ''}. Press Enter to select.`}
+      onKeyDown={(e) => {
+        if (isImageKind && e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault();
+          onClick();
+        }
+      }}
       onDragStart={(e) => {
         e.dataTransfer.effectAllowed = 'copyMove';
         e.dataTransfer.setData('text/plain', `placement-${idx}`);
@@ -1772,24 +1876,32 @@ function OverlayBox({
       >
         <X className="h-2.5 w-2.5" />
       </button>
-      {isSelected && isImageKind && (
-        <button
-          type="button"
-          aria-label={`Resize ${p.kind} field`}
-          title="Drag to resize. Use arrow keys for precise adjustments."
-          onPointerDown={handleResizeStart}
-          onPointerMove={handleResizeMove}
-          onPointerUp={() => { resizeStartRef.current = null; }}
-          onPointerCancel={() => { resizeStartRef.current = null; }}
-          onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
-          onClick={(e) => e.stopPropagation()}
-          onKeyDown={handleResizeKeyDown}
-          draggable={false}
-          className="absolute -right-3 -bottom-3 z-20 h-7 w-7 rounded-md border border-white bg-brand-500 text-white shadow-sm grid place-items-center cursor-nwse-resize touch-none focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-400"
-        >
-          <MoveDiagonal2 className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
-      )}
+      {isSelected && isImageKind && resizeCorners.map(({ corner, position, cursor, label }) => (
+          <button
+            key={corner}
+            type="button"
+            aria-label={`Resize ${p.kind} from ${label} corner`}
+            aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight Shift+ArrowUp Shift+ArrowDown Shift+ArrowLeft Shift+ArrowRight"
+            title="Drag this corner to resize. Use arrow keys for precise adjustments."
+            onPointerDown={(e) => handleResizeStart(e, corner)}
+            onPointerMove={handleResizeMove}
+            onPointerUp={() => { resizeStartRef.current = null; }}
+            onPointerCancel={() => { resizeStartRef.current = null; }}
+            onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); }}
+            onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => handleResizeKeyDown(e, corner)}
+            draggable={false}
+            className={cn(
+              'absolute z-20 h-6 w-6 rounded-full border-2 border-brand-600 bg-bg-base shadow-sm grid place-items-center',
+              'hover:scale-110 hover:bg-brand-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-400',
+              'touch-none transition-transform',
+              position,
+              cursor,
+            )}
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-brand-500" aria-hidden="true" />
+          </button>
+      ))}
     </div>
   );
 }
