@@ -141,6 +141,7 @@ export type PlacementKind =
   | 'date'
   | 'time'
   | 'initials'
+  | 'text_edit'
   | 'signature'
   | 'photo'
   // Authoring kinds — these render into a rectangle rather than at a point.
@@ -158,6 +159,7 @@ export interface Placement {
   y: number;
   value?: string | null;
   field_name?: string | null;
+  original_text?: string | null;
   fontsize?: number;
   width?: number;
   height?: number;

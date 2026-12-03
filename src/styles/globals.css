@@ -137,3 +137,24 @@
     pointer-events: none;
   }
 }
+
+/* The PDF text layer is inert unless the user explicitly selects Edit text. */
+.react-pdf__Page__textContent {
+  pointer-events: none;
+  user-select: none;
+}
+
+.document-text-edit-mode .react-pdf__Page__textContent {
+  pointer-events: auto;
+  user-select: text;
+  cursor: text;
+}
+
+.document-text-edit-mode .react-pdf__Page__textContent span {
+  cursor: text;
+}
+
+.document-text-edit-mode .react-pdf__Page__textContent ::selection {
+  background: rgb(168 85 247 / 0.34);
+  color: transparent;
+}
