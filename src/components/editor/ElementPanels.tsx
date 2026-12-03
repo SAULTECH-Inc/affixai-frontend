@@ -164,15 +164,28 @@ export function AuthoringPreview({
   }
 
   if (p.kind === 'line') {
+    const direction = p.line_direction ?? 'horizontal';
+    const start = direction === 'vertical' ? [50, 0] : direction === 'diagonal' ? [0, 0] : [0, 50];
+    const end = direction === 'vertical' ? [50, 100] : direction === 'diagonal' ? [100, 100] : [100, 50];
+    const lineType = p.line_type ?? 'solid';
     return (
       <svg className="h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <marker id="affix-line-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto" markerUnits="userSpaceOnUse">
+            <path d="M0 0L8 4L0 8Z" fill={p.color ?? '#000000'} />
+          </marker>
+        </defs>
         <line
-          x1="0"
-          y1="50"
-          x2="100"
-          y2="50"
+          x1={start[0]}
+          y1={start[1]}
+          x2={end[0]}
+          y2={end[1]}
           stroke={p.color ?? '#000000'}
           strokeWidth={p.stroke_width ?? 1.5}
+          strokeDasharray={lineType === 'dashed' ? '7 5' : lineType === 'dotted' ? '1 5' : undefined}
+          strokeLinecap={lineType === 'dotted' ? 'round' : 'butt'}
+          markerEnd={['arrow', 'double_arrow'].includes(lineType) ? 'url(#affix-line-arrow)' : undefined}
+          markerStart={lineType === 'double_arrow' ? 'url(#affix-line-arrow)' : undefined}
           vectorEffect="non-scaling-stroke"
         />
       </svg>
@@ -180,6 +193,14 @@ export function AuthoringPreview({
   }
 
   if (p.kind === 'shape') {
+    const shapeType = p.shape_type ?? 'rectangle';
+    const polygonPoints: Record<string, string> = {
+      triangle: '50,3 97,97 3,97',
+      diamond: '50,3 97,50 50,97 3,50',
+      pentagon: '50,3 97,38 79,96 21,96 3,38',
+      hexagon: '25,3 75,3 97,50 75,97 25,97 3,50',
+      star: '50,2 61,36 97,36 68,57 79,94 50,71 21,94 32,57 3,36 39,36',
+    };
     const shapeProps = {
       fill: p.fill_color ?? 'transparent',
       stroke: p.color ?? '#000000',
@@ -188,10 +209,10 @@ export function AuthoringPreview({
     };
     return (
       <svg className="h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-        {p.shape_type === 'ellipse' ? (
+        {shapeType === 'ellipse' ? (
           <ellipse cx="50" cy="50" rx="47" ry="47" {...shapeProps} />
-        ) : p.shape_type === 'triangle' ? (
-          <polygon points="50,3 97,97 3,97" {...shapeProps} />
+        ) : shapeType !== 'rectangle' ? (
+          <polygon points={polygonPoints[shapeType] ?? polygonPoints.triangle} {...shapeProps} />
         ) : (
           <rect x="3" y="3" width="94" height="94" {...shapeProps} />
         )}
@@ -250,6 +271,44 @@ export function AuthoringInspector({
   if (p.kind === 'line') {
     return (
       <div className="space-y-3">
+        <div className="grid grid-cols-2 gap-2">
+          <div className="space-y-1.5">
+            <Label htmlFor="line-type">Line style</Label>
+            <select
+              id="line-type"
+              value={p.line_type ?? 'solid'}
+              onChange={(e) => onChange({ line_type: e.target.value as Placement['line_type'] })}
+              className="h-9 w-full rounded-lg border border-border bg-bg-elevated px-2 text-sm text-fg"
+            >
+              <option value="solid">Solid</option>
+              <option value="dashed">Dashed</option>
+              <option value="dotted">Dotted</option>
+              <option value="arrow">Arrow</option>
+              <option value="double_arrow">Double arrow</option>
+            </select>
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="line-direction">Direction</Label>
+            <select
+              id="line-direction"
+              value={p.line_direction ?? 'horizontal'}
+              onChange={(e) => {
+                const direction = e.target.value as Placement['line_direction'];
+                const dimensions = direction === 'vertical'
+                  ? { width: 18, height: 220 }
+                  : direction === 'diagonal'
+                    ? { width: 220, height: 120 }
+                    : { width: 220, height: 18 };
+                onChange({ line_direction: direction, ...dimensions });
+              }}
+              className="h-9 w-full rounded-lg border border-border bg-bg-elevated px-2 text-sm text-fg"
+            >
+              <option value="horizontal">Horizontal</option>
+              <option value="vertical">Vertical</option>
+              <option value="diagonal">Diagonal</option>
+            </select>
+          </div>
+        </div>
         <div className="space-y-1.5">
           <Label htmlFor="line-color">Line color</Label>
           <div className="flex items-center gap-2">
@@ -297,6 +356,10 @@ export function AuthoringInspector({
             <option value="rectangle">Rectangle</option>
             <option value="ellipse">Ellipse</option>
             <option value="triangle">Triangle</option>
+            <option value="diamond">Diamond</option>
+            <option value="pentagon">Pentagon</option>
+            <option value="hexagon">Hexagon</option>
+            <option value="star">Star</option>
           </select>
         </div>
         <div className="space-y-1.5">
@@ -461,10 +524,12 @@ export function AuthoringInspector({
 
     return (
       <div className="space-y-3">
-        <div className="flex items-center gap-2">
+        <p className="text-xs text-fg-muted">{rows.length} rows × {cols} columns</p>
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             size="sm"
             variant="outline"
+            disabled={rows.length >= 20}
             onClick={() => setRows([...rows, Array(cols).fill('')])}
           >
             <Plus className="h-3.5 w-3.5" />
@@ -473,11 +538,22 @@ export function AuthoringInspector({
           <Button
             size="sm"
             variant="outline"
+            disabled={cols >= 12}
             onClick={() => setRows(rows.map((r) => [...r, '']))}
           >
             <Plus className="h-3.5 w-3.5" />
             Column
           </Button>
+          <button
+            type="button"
+            aria-label="Remove last column"
+            title="Remove last column"
+            disabled={cols <= 1}
+            onClick={() => setRows(rows.map((r) => r.slice(0, -1)))}
+            className="grid h-8 w-8 place-items-center rounded-md border border-border text-fg-subtle hover:text-danger disabled:opacity-30"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
         </div>
 
         <div className="space-y-1.5 max-h-64 overflow-y-auto pr-1">

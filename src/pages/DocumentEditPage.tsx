@@ -69,6 +69,10 @@ interface DraggablePaletteItem {
   width: number;
   height: number;
   shape_type?: Placement['shape_type'];
+  rows?: string[][];
+  header?: boolean;
+  line_type?: Placement['line_type'];
+  line_direction?: Placement['line_direction'];
 }
 
 /**
@@ -107,8 +111,9 @@ function normalisePersistedPlacement(p: any): Placement {
       border_color: p.border_color ?? undefined,
       fill_color: p.fill_color ?? null,
       stroke_width: p.stroke_width ?? undefined,
+      line_type: p.line_type ?? 'solid',
+      line_direction: p.line_direction ?? 'horizontal',
       shape_type: p.shape_type ?? undefined,
-      original_text: p.original_text ?? null,
       align: p.align ?? undefined,
       keep_proportion: p.keep_proportion ?? undefined,
     };
@@ -274,10 +279,29 @@ export default function DocumentEditPage() {
       color: defaults.color,
       width: item.width,
       height: item.height,
-      ...(item.kind === 'table' ? { rows: [['Heading 1', 'Heading 2'], ['', '']] } : {}),
+      ...(item.kind === 'table' ? { rows: item.rows ?? [['Heading 1', 'Heading 2', 'Heading 3'], ['', '', ''], ['', '', '']], header: item.header ?? true } : {}),
       ...(item.kind === 'shape' ? { shape_type: item.shape_type ?? 'rectangle' } : {}),
       ...(item.kind === 'line' || item.kind === 'shape' ? { stroke_width: 1.5 } : {}),
+      ...(item.kind === 'line' ? { line_type: item.line_type ?? 'solid', line_direction: item.line_direction ?? 'horizontal' } : {}),
     };
+  }
+
+  function togglePaletteItem(item: DraggablePaletteItem) {
+    setArmedItem((current) => {
+      if (current?.id === item.id) return null;
+      return {
+        ...item,
+        ...(item.kind === 'table' ? {
+          rows: item.rows ?? [['Heading 1', 'Heading 2', 'Heading 3'], ['', '', ''], ['', '', '']],
+          header: item.header ?? true,
+        } : {}),
+        ...(item.kind === 'shape' ? { shape_type: item.shape_type ?? 'rectangle' } : {}),
+        ...(item.kind === 'line' ? {
+          line_type: item.line_type ?? 'solid',
+          line_direction: item.line_direction ?? 'horizontal',
+        } : {}),
+      };
+    });
   }
 
   // Drag state — refs so async event handlers see fresh values.
@@ -421,8 +445,8 @@ export default function DocumentEditPage() {
     items.push({ id: 'ph.time', label: 'Time', kind: 'time', value: '', icon: <Clock className="h-3.5 w-3.5" />, width: 70, height: 18 });
     items.push({ id: 'ph.signature', label: 'Signature', kind: 'signature', icon: <PenTool className="h-3.5 w-3.5" />, width: 180, height: 40 });
     items.push({ id: 'ph.photo', label: 'Passport Photo', kind: 'photo', icon: <Camera className="h-3.5 w-3.5" />, width: 100, height: 130 });
-    // Authoring elements. Each drops in empty and is configured in the
-    // inspector once selected, so dragging one on is never blocked by a modal.
+    // Authoring elements can be configured before click-to-place, then refined
+    // in the inspector after the placement lands on the page.
     for (const kind of AUTHORING_KINDS) {
       const size = AUTHORING_DEFAULT_SIZE[kind];
       items.push({
@@ -888,9 +912,8 @@ export default function DocumentEditPage() {
               armedItem={armedItem}
               defaults={defaults}
               onPaletteSearch={setPaletteSearch}
-              onArm={(it) => {
-                setArmedItem((cur) => (cur?.id === it.id ? null : it));
-              }}
+              onArm={togglePaletteItem}
+              onArmedItemChange={setArmedItem}
               onDisarm={() => setArmedItem(null)}
               documentId={id!}
               onAssetUploaded={(a, url) =>
@@ -940,7 +963,11 @@ export default function DocumentEditPage() {
           armedItem={armedItem}
           defaults={defaults}
           onPaletteSearch={setPaletteSearch}
-          onArm={(it) => { setArmedItem((cur) => (cur?.id === it.id ? null : it)); setSheetOpen(false); }}
+          onArm={(it) => {
+            togglePaletteItem(it);
+            if (!['line', 'table', 'shape'].includes(it.kind)) setSheetOpen(false);
+          }}
+          onArmedItemChange={setArmedItem}
           onDisarm={() => setArmedItem(null)}
           documentId={id!}
           onAssetUploaded={(a, url) =>
@@ -971,6 +998,7 @@ interface EditPalettePanelProps {
   defaults: { font_family: string; fontsize: number; bold: boolean; italic: boolean; color: string };
   onPaletteSearch: (v: string) => void;
   onArm: (it: DraggablePaletteItem) => void;
+  onArmedItemChange: (it: DraggablePaletteItem) => void;
   onDisarm: () => void;
   onDefaultsChange: (v: any) => void;
   onPaletteDragStart: (it: DraggablePaletteItem) => void;
@@ -990,6 +1018,7 @@ function EditPalettePanel({
   defaults,
   onPaletteSearch,
   onArm,
+  onArmedItemChange,
   onDisarm,
   onDefaultsChange,
   onPaletteDragStart,
@@ -1049,6 +1078,76 @@ function EditPalettePanel({
           >
             Done
           </button>
+        </div>
+      )}
+
+      {armedItem && ['line', 'table', 'shape'].includes(armedItem.kind) && (
+        <div className="mb-3 space-y-3 rounded-lg border border-border bg-bg-inset p-3">
+          <p className="text-xs font-semibold text-fg">Set options before placing</p>
+          {armedItem.kind === 'table' && (() => {
+            const rows = armedItem.rows ?? [['Heading 1', 'Heading 2', 'Heading 3'], ['', '', ''], ['', '', '']];
+            const rowCount = rows.length;
+            const columnCount = Math.max(1, ...rows.map((row) => row.length));
+            const resizeTable = (nextRows: number, nextColumns: number) => {
+              const resized = Array.from({ length: nextRows }, (_, rowIndex) =>
+                Array.from({ length: nextColumns }, (_, columnIndex) =>
+                  rows[rowIndex]?.[columnIndex]
+                    ?? (armedItem.header !== false && rowIndex === 0 ? `Heading ${columnIndex + 1}` : '')
+                )
+              );
+              onArmedItemChange({ ...armedItem, rows: resized });
+            };
+            return (
+              <>
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1 text-xs text-fg-muted">
+                    Rows
+                    <Input aria-label="Initial table rows" type="number" min={1} max={20} value={rowCount} onChange={(event) => resizeTable(Math.min(20, Math.max(1, Number(event.target.value) || 1)), columnCount)} />
+                  </label>
+                  <label className="space-y-1 text-xs text-fg-muted">
+                    Columns
+                    <Input aria-label="Initial table columns" type="number" min={1} max={12} value={columnCount} onChange={(event) => resizeTable(rowCount, Math.min(12, Math.max(1, Number(event.target.value) || 1)))} />
+                  </label>
+                </div>
+                <label className="flex items-center gap-2 text-xs text-fg-muted">
+                  <input type="checkbox" checked={armedItem.header !== false} onChange={(event) => onArmedItemChange({ ...armedItem, header: event.target.checked })} />
+                  First row is a header
+                </label>
+              </>
+            );
+          })()}
+          {armedItem.kind === 'line' && (
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-1 text-xs text-fg-muted">
+                Line style
+                <select aria-label="Line style before placing" value={armedItem.line_type ?? 'solid'} onChange={(event) => onArmedItemChange({ ...armedItem, line_type: event.target.value as Placement['line_type'] })} className="h-9 w-full rounded-lg border border-border bg-bg-elevated px-2 text-sm text-fg">
+                  <option value="solid">Solid</option><option value="dashed">Dashed</option><option value="dotted">Dotted</option><option value="arrow">Arrow</option><option value="double_arrow">Double arrow</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-xs text-fg-muted">
+                Direction
+                <select aria-label="Line direction before placing" value={armedItem.line_direction ?? 'horizontal'} onChange={(event) => {
+                  const direction = event.target.value as Placement['line_direction'];
+                  const dimensions = direction === 'vertical'
+                    ? { width: 18, height: 220 }
+                    : direction === 'diagonal'
+                      ? { width: 220, height: 120 }
+                      : { width: 220, height: 18 };
+                  onArmedItemChange({ ...armedItem, ...dimensions, line_direction: direction });
+                }} className="h-9 w-full rounded-lg border border-border bg-bg-elevated px-2 text-sm text-fg">
+                  <option value="horizontal">Horizontal</option><option value="vertical">Vertical</option><option value="diagonal">Diagonal</option>
+                </select>
+              </label>
+            </div>
+          )}
+          {armedItem.kind === 'shape' && (
+            <label className="block space-y-1 text-xs text-fg-muted">
+              Shape
+              <select aria-label="Shape type before placing" value={armedItem.shape_type ?? 'rectangle'} onChange={(event) => onArmedItemChange({ ...armedItem, shape_type: event.target.value as Placement['shape_type'] })} className="h-9 w-full rounded-lg border border-border bg-bg-elevated px-2 text-sm text-fg">
+                <option value="rectangle">Rectangle</option><option value="ellipse">Ellipse</option><option value="triangle">Triangle</option><option value="diamond">Diamond</option><option value="pentagon">Pentagon</option><option value="hexagon">Hexagon</option><option value="star">Star</option>
+              </select>
+            </label>
+          )}
         </div>
       )}
 
