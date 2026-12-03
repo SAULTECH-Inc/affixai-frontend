@@ -1,5 +1,6 @@
 /**
- * Authoring elements for the placement editor: image, link, rich text, table.
+ * Authoring elements for the placement editor: image, link, rich text, table,
+ * line, and shape.
  *
  * Kept out of DocumentEditPage.tsx deliberately — that file is already ~2,200
  * lines, and the per-kind property editing here is self-contained. The editor
@@ -12,7 +13,9 @@ import {
   Image as ImageIcon,
   Link2,
   Lock,
+  Minus,
   Plus,
+  Shapes,
   Table as TableIcon,
   Trash2,
   Type,
@@ -28,7 +31,9 @@ import { RichTextEditor } from '@/components/ui/RichTextEditor';
 import type { DocumentAsset, Placement, PlacementKind } from '@/types';
 
 /** Kinds this module owns. */
-export const AUTHORING_KINDS: PlacementKind[] = ['image', 'link', 'richtext', 'table'];
+export const AUTHORING_KINDS: PlacementKind[] = [
+  'image', 'link', 'richtext', 'table', 'line', 'shape',
+];
 
 export function isAuthoringKind(kind: PlacementKind): boolean {
   return AUTHORING_KINDS.includes(kind);
@@ -39,6 +44,8 @@ export const AUTHORING_ICONS: Record<string, JSX.Element> = {
   link: <Link2 className="h-3.5 w-3.5" />,
   richtext: <Type className="h-3.5 w-3.5" />,
   table: <TableIcon className="h-3.5 w-3.5" />,
+  line: <Minus className="h-3.5 w-3.5" />,
+  shape: <Shapes className="h-3.5 w-3.5" />,
 };
 
 /** Sensible starting box for each kind, in PDF points. */
@@ -47,6 +54,8 @@ export const AUTHORING_DEFAULT_SIZE: Record<string, { width: number; height: num
   link: { width: 160, height: 16 },
   richtext: { width: 320, height: 120 },
   table: { width: 380, height: 90 },
+  line: { width: 220, height: 18 },
+  shape: { width: 140, height: 100 },
 };
 
 /**
@@ -154,6 +163,42 @@ export function AuthoringPreview({
     );
   }
 
+  if (p.kind === 'line') {
+    return (
+      <svg className="h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        <line
+          x1="0"
+          y1="50"
+          x2="100"
+          y2="50"
+          stroke={p.color ?? '#000000'}
+          strokeWidth={p.stroke_width ?? 1.5}
+          vectorEffect="non-scaling-stroke"
+        />
+      </svg>
+    );
+  }
+
+  if (p.kind === 'shape') {
+    const shapeProps = {
+      fill: p.fill_color ?? 'transparent',
+      stroke: p.color ?? '#000000',
+      strokeWidth: p.stroke_width ?? 1.5,
+      vectorEffect: 'non-scaling-stroke' as const,
+    };
+    return (
+      <svg className="h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+        {p.shape_type === 'ellipse' ? (
+          <ellipse cx="50" cy="50" rx="47" ry="47" {...shapeProps} />
+        ) : p.shape_type === 'triangle' ? (
+          <polygon points="50,3 97,97 3,97" {...shapeProps} />
+        ) : (
+          <rect x="3" y="3" width="94" height="94" {...shapeProps} />
+        )}
+      </svg>
+    );
+  }
+
   return null;
 }
 
@@ -163,11 +208,13 @@ export function AuthoringInspector({
   documentId,
   onChange,
   onAssetUploaded,
+  assetUploadPath,
 }: {
   placement: Placement;
   documentId: string;
   onChange: (patch: Partial<Placement>) => void;
   onAssetUploaded: (asset: DocumentAsset, objectUrl: string) => void;
+  assetUploadPath?: string;
 }) {
   const fileRef = useRef<HTMLInputElement | null>(null);
 
@@ -176,7 +223,7 @@ export function AuthoringInspector({
       const form = new FormData();
       form.append('file', file);
       const { data } = await api.post<DocumentAsset>(
-        `/documents/${documentId}/assets`,
+        assetUploadPath ?? `/documents/${documentId}/assets`,
         form,
         { headers: { 'Content-Type': 'multipart/form-data' } }
       );
@@ -199,6 +246,119 @@ export function AuthoringInspector({
     onError: (err: any) =>
       toast.error(err?.response?.data?.detail || 'Could not upload that image'),
   });
+
+  if (p.kind === 'line') {
+    return (
+      <div className="space-y-3">
+        <div className="space-y-1.5">
+          <Label htmlFor="line-color">Line color</Label>
+          <div className="flex items-center gap-2">
+            <input
+              id="line-color"
+              type="color"
+              value={p.color ?? '#000000'}
+              onChange={(e) => onChange({ color: e.target.value })}
+              className="h-9 w-11 rounded-md border border-border bg-bg-elevated p-1"
+            />
+            <Input
+              aria-label="Line color hex value"
+              value={p.color ?? '#000000'}
+              onChange={(e) => onChange({ color: e.target.value })}
+            />
+          </div>
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="line-stroke-width">Thickness (pt)</Label>
+          <Input
+            id="line-stroke-width"
+            type="number"
+            min={0.5}
+            max={20}
+            step={0.5}
+            value={p.stroke_width ?? 1.5}
+            onChange={(e) => onChange({ stroke_width: Math.min(20, Math.max(0.5, Number(e.target.value) || 1)) })}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (p.kind === 'shape') {
+    return (
+      <div className="space-y-3">
+        <div className="space-y-1.5">
+          <Label htmlFor="shape-type">Shape</Label>
+          <select
+            id="shape-type"
+            value={p.shape_type ?? 'rectangle'}
+            onChange={(e) => onChange({ shape_type: e.target.value as Placement['shape_type'] })}
+            className="w-full h-9 px-2 rounded-lg bg-bg-elevated border border-border text-sm text-fg"
+          >
+            <option value="rectangle">Rectangle</option>
+            <option value="ellipse">Ellipse</option>
+            <option value="triangle">Triangle</option>
+          </select>
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="shape-stroke">Outline color</Label>
+          <div className="flex items-center gap-2">
+            <input
+              id="shape-stroke"
+              type="color"
+              value={p.color ?? '#000000'}
+              onChange={(e) => onChange({ color: e.target.value })}
+              className="h-9 w-11 rounded-md border border-border bg-bg-elevated p-1"
+            />
+            <Input
+              aria-label="Outline color hex value"
+              value={p.color ?? '#000000'}
+              onChange={(e) => onChange({ color: e.target.value })}
+            />
+          </div>
+        </div>
+        <div className="space-y-1.5">
+          <Label htmlFor="shape-stroke-width">Outline thickness (pt)</Label>
+          <Input
+            id="shape-stroke-width"
+            type="number"
+            min={0.5}
+            max={20}
+            step={0.5}
+            value={p.stroke_width ?? 1.5}
+            onChange={(e) => onChange({ stroke_width: Math.min(20, Math.max(0.5, Number(e.target.value) || 1)) })}
+          />
+        </div>
+        <label className="flex items-center gap-2 text-xs text-fg-muted">
+          <input
+            type="checkbox"
+            checked={!!p.fill_color}
+            onChange={(e) => onChange({ fill_color: e.target.checked ? '#ffffff' : null })}
+          />
+          Fill shape
+        </label>
+        {p.fill_color && (
+          <div className="space-y-1.5">
+            <Label htmlFor="shape-fill">Fill color</Label>
+            <div className="flex items-center gap-2">
+              <input
+                id="shape-fill"
+                type="color"
+                value={p.fill_color}
+                onChange={(e) => onChange({ fill_color: e.target.value })}
+                className="h-9 w-11 rounded-md border border-border bg-bg-elevated p-1"
+              />
+              <Input
+                aria-label="Fill color hex value"
+                value={p.fill_color}
+                onChange={(e) => onChange({ fill_color: e.target.value })}
+              />
+            </div>
+          </div>
+        )}
+        <p className="text-xs text-fg-subtle">Shapes are transparent until you turn on fill.</p>
+      </div>
+    );
+  }
 
   if (p.kind === 'image') {
     return (

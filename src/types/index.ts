@@ -147,7 +147,9 @@ export type PlacementKind =
   | 'image'
   | 'link'
   | 'richtext'
-  | 'table';
+  | 'table'
+  | 'line'
+  | 'shape';
 
 export interface Placement {
   kind: PlacementKind;
@@ -176,6 +178,9 @@ export interface Placement {
   header?: boolean;           // kind="table", style the first row
   col_widths?: number[] | null;
   border_color?: string;
+  fill_color?: string | null;
+  stroke_width?: number;
+  shape_type?: 'rectangle' | 'ellipse' | 'triangle';
   align?: 'left' | 'right' | 'center' | 'justify';
   keep_proportion?: boolean;
 }
