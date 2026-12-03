@@ -1,7 +1,7 @@
 import { useRef, useState, useEffect } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useSearchParams } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
-import { FileSignature, FileText, Loader2, Download, Sparkles, AlertTriangle, Edit3 } from 'lucide-react';
+import { FileSignature, FileText, Loader2, Download, Sparkles, AlertTriangle } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '@/lib/api';
 import { Card, CardContent } from '@/components/ui/Card';
@@ -11,7 +11,6 @@ import { PageHeader } from '@/components/layout/PageHeader';
 import type { AutoSignOut } from '@/types';
 
 export default function AutoSignPage() {
-  const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [file, setFile] = useState<File | null>(null);
@@ -165,14 +164,6 @@ export default function AutoSignPage() {
               <div className="flex flex-wrap gap-2">
                 <Button variant="outline" onClick={startOver}>
                   Sign another
-                </Button>
-                <Button
-                  variant="outline"
-                  onClick={() => navigate(`/documents/${result.document_id}/edit`)}
-                  title="Replace selectable PDF text or adjust signing fields"
-                >
-                  <Edit3 className="h-4 w-4" />
-                  Edit document
                 </Button>
                 <Button onClick={downloadSigned}>
                   <Download className="h-4 w-4" />

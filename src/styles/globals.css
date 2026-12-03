@@ -138,23 +138,52 @@
   }
 }
 
-/* The PDF text layer is inert unless the user explicitly selects Edit text. */
+/* Auto-Sign only places signing fields over the uploaded source PDF. */
 .react-pdf__Page__textContent {
   pointer-events: none;
   user-select: none;
 }
 
-.document-text-edit-mode .react-pdf__Page__textContent {
-  pointer-events: auto;
-  user-select: text;
-  cursor: text;
+.pdf-editor-content {
+  box-sizing: border-box;
+  padding: clamp(1.5rem, 7vw, 4.5rem);
+  color: #20252d;
+  font-family: Arial, Calibri, sans-serif;
+  font-size: 16px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
 }
 
-.document-text-edit-mode .react-pdf__Page__textContent span {
-  cursor: text;
+.pdf-editor-content:focus-visible {
+  outline: 2px solid rgb(168 85 247 / 0.45);
+  outline-offset: -2px;
 }
 
-.document-text-edit-mode .react-pdf__Page__textContent ::selection {
-  background: rgb(168 85 247 / 0.34);
-  color: transparent;
+.pdf-editor-content h1,
+.pdf-editor-content h2,
+.pdf-editor-content h3,
+.pdf-editor-content h4,
+.pdf-editor-content h5,
+.pdf-editor-content h6 {
+  margin: 1.25em 0 0.45em;
+  color: #151922;
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.pdf-editor-content h1 { font-size: 2em; }
+.pdf-editor-content h2 { font-size: 1.55em; }
+.pdf-editor-content h3 { font-size: 1.25em; }
+.pdf-editor-content p { min-height: 1.65em; margin: 0 0 0.65em; }
+.pdf-editor-content ul,
+.pdf-editor-content ol { margin: 0.35em 0 0.85em; padding-left: 1.7em; }
+.pdf-editor-content blockquote { margin: 0.75em 0; padding-left: 1em; border-left: 3px solid #cbd0d7; color: #505763; }
+.pdf-editor-content table { width: 100%; margin: 1em 0; border-collapse: collapse; table-layout: fixed; }
+.pdf-editor-content td,
+.pdf-editor-content th { min-width: 48px; border: 1px solid #aeb4bd; padding: 0.45em 0.55em; vertical-align: top; }
+.pdf-editor-content img { display: inline-block; max-width: 100%; height: auto; }
+.pdf-editor-content hr { margin: 1em 0; border: 0; border-top: 1px solid #aeb4bd; }
+
+@media (max-width: 640px) {
+  .pdf-editor-content { min-height: 60vh; font-size: 15px; }
 }
