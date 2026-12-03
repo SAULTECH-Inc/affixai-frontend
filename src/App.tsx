@@ -51,6 +51,7 @@ import SettingsPage from '@/pages/SettingsPage';
 import DocumentsPage from '@/pages/DocumentsPage';
 import DocumentViewPage from '@/pages/DocumentViewPage';
 import DocumentEditPage from '@/pages/DocumentEditPage';
+import PdfEditorPage from '@/pages/PdfEditorPage';
 import SignaturesPage from '@/pages/SignaturesPage';
 import PassportPhotoPage from '@/pages/PassportPhotoPage';
 import EnterprisePage from '@/pages/EnterprisePage';
@@ -167,6 +168,8 @@ function App() {
             <Route path="/notes" element={<NotesPage />} />
             <Route path="/templates" element={<TemplatesPage />} />
             <Route path="/documents" element={<DocumentsPage />} />
+            <Route path="/edit-pdf" element={<PdfEditorPage />} />
+            <Route path="/edit-pdf/:id" element={<PdfEditorPage />} />
             <Route path="/documents/:id" element={<DocumentViewPage />} />
             <Route path="/documents/:id/edit" element={<DocumentEditPage />} />
             <Route path="/documents/:id/sign" element={<ParticipantSignPage />} />

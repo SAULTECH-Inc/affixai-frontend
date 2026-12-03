@@ -263,6 +263,12 @@ export default function DocumentsPage() {
                 Auto-Sign new
               </Button>
             </Link>
+            <Link to="/edit-pdf">
+              <Button variant="outline">
+                <PenLine className="h-4 w-4" />
+                Edit PDF
+              </Button>
+            </Link>
           </>
         }
       />
@@ -520,7 +526,7 @@ export default function DocumentsPage() {
                      * next step.
                      */}
                     {d.status === 'draft' && (
-                      <Link to={`/documents/${d.id}/edit`}>
+                      <Link to={d.metadata?.purpose === 'pdf_edit' ? `/edit-pdf/${d.id}` : `/documents/${d.id}/edit`}>
                         <Button size="sm" variant="outline">
                           <Pencil className="h-3.5 w-3.5" />
                           Continue

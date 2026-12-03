@@ -18,6 +18,7 @@ import {
   ArrowRightLeft,
   LayoutTemplate,
   NotebookPen,
+  PenLine,
 } from 'lucide-react';
 import { cn } from '@/lib/cn';
 import { useAuthStore } from '@/store/authStore';
@@ -37,6 +38,7 @@ const NAV: NavItem[] = [
   { to: '/inbox', label: 'Inbox', icon: Inbox },
   { to: '/data-vault', label: 'Data Vault', icon: Database, tourId: 'nav-vault' },
   { to: '/auto-sign', label: 'Auto-Sign', icon: FileSignature, accent: true, tourId: 'nav-autosign' },
+  { to: '/edit-pdf', label: 'Edit PDF', icon: PenLine },
   { to: '/convert', label: 'Converter', icon: ArrowRightLeft },
   { to: '/notes', label: 'AI Notes', icon: NotebookPen },
   { to: '/templates', label: 'Templates', icon: LayoutTemplate },

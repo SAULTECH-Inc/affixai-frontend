@@ -141,7 +141,6 @@ export type PlacementKind =
   | 'date'
   | 'time'
   | 'initials'
-  | 'text_edit'
   | 'signature'
   | 'photo'
   // Authoring kinds — these render into a rectangle rather than at a point.
@@ -159,7 +158,6 @@ export interface Placement {
   y: number;
   value?: string | null;
   field_name?: string | null;
-  original_text?: string | null;
   fontsize?: number;
   width?: number;
   height?: number;
@@ -182,7 +180,9 @@ export interface Placement {
   border_color?: string;
   fill_color?: string | null;
   stroke_width?: number;
-  shape_type?: 'rectangle' | 'ellipse' | 'triangle';
+  line_type?: 'solid' | 'dashed' | 'dotted' | 'arrow' | 'double_arrow';
+  line_direction?: 'horizontal' | 'vertical' | 'diagonal';
+  shape_type?: 'rectangle' | 'ellipse' | 'triangle' | 'diamond' | 'pentagon' | 'hexagon' | 'star';
   align?: 'left' | 'right' | 'center' | 'justify';
   keep_proportion?: boolean;
 }
