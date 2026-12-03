@@ -17,6 +17,7 @@ import {
   CloudOff,
   Loader2,
   MessageSquare,
+  Edit3,
   Lock,
   Send as SendIcon,
   CornerDownRight,
@@ -108,6 +109,7 @@ function normalisePersistedPlacement(p: any): Placement {
       fill_color: p.fill_color ?? null,
       stroke_width: p.stroke_width ?? undefined,
       shape_type: p.shape_type ?? undefined,
+      original_text: p.original_text ?? null,
       align: p.align ?? undefined,
       keep_proportion: p.keep_proportion ?? undefined,
     };
@@ -152,6 +154,7 @@ export default function DocumentEditPage() {
   // Exits via Escape, clicking the same toolbar button, or after submitting
   // a new pin (one-at-a-time UX).
   const [commentMode, setCommentMode] = useState(false);
+  const [textEditMode, setTextEditMode] = useState(false);
   const [pendingComment, setPendingComment] = useState<{
     page: number;
     x: number;
@@ -222,6 +225,7 @@ export default function DocumentEditPage() {
       if (e.key === 'Escape') {
         setArmedItem(null);
         setCommentMode(false);
+        setTextEditMode(false);
         setPendingComment(null);
       }
     };
@@ -575,7 +579,7 @@ export default function DocumentEditPage() {
     onSuccess: async (data) => {
       if (data.placed > 0) {
         toast.success(
-          `Saved — ${data.placed} field${data.placed === 1 ? '' : 's'} stamped`,
+          `Saved — ${data.placed} document change${data.placed === 1 ? '' : 's'} applied`,
           {
             description: "It's in your Documents queue — re-download anytime.",
             action: {
@@ -597,7 +601,10 @@ export default function DocumentEditPage() {
         const url = URL.createObjectURL(r.data);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `signed-${id}.pdf`;
+        const prefix = placements.some((placement) => placement.kind === 'text_edit')
+          ? 'edited'
+          : 'signed';
+        a.download = `${prefix}-${id}.pdf`;
         a.click();
         URL.revokeObjectURL(url);
       } catch {
@@ -649,6 +656,7 @@ export default function DocumentEditPage() {
     pdfPageWidth: number,
   ) {
     e.preventDefault();
+    if (textEditMode) return;
     const source = dragSourceRef.current;
     if (!source) return;
 
@@ -684,6 +692,7 @@ export default function DocumentEditPage() {
     page: number,
     pdfPageWidth: number,
   ) {
+    if (textEditMode) return;
     // Comment mode short-circuits everything else: instead of placing a
     // field, capture the click position and open the composer popover.
     if (commentMode) {
@@ -722,18 +731,68 @@ export default function DocumentEditPage() {
     );
   }
 
+  function addTextEdit(
+    page: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    sourceText: string,
+    fontsize: number,
+  ) {
+    const idx = placements.length;
+    setPlacements((prev) => [
+      ...prev,
+      {
+        kind: 'text_edit',
+        page,
+        x,
+        y,
+        width,
+        height,
+        value: sourceText,
+        original_text: sourceText,
+        fontsize,
+        font_family: 'helv',
+        bold: false,
+        italic: false,
+        color: '#000000',
+      },
+    ]);
+    setSelectedIdx(idx);
+    window.getSelection()?.removeAllRanges();
+  }
+
   return (
     <div>
       <PageHeader
         title="Edit document"
-        description="Auto-filled fields appear as draggable boxes. Move them, delete them, or drop more from the palette."
+        description="Select text to replace it, or adjust signing fields on the PDF."
         actions={
           <div className="flex items-center gap-2">
             <DraftStatusBadge status={draftStatus} lastSavedAt={lastDraftAt} />
             <Button
+              variant={textEditMode ? 'primary' : 'outline'}
+              onClick={() => {
+                setTextEditMode((current) => !current);
+                setArmedItem(null);
+                setCommentMode(false);
+                setPendingComment(null);
+                setSelectedIdx(null);
+              }}
+              aria-pressed={textEditMode}
+              title={textEditMode
+                ? 'Finish text editing'
+                : 'Select text in the PDF to replace it'}
+            >
+              <Edit3 className="h-4 w-4" />
+              {textEditMode ? 'Done editing' : 'Edit text'}
+            </Button>
+            <Button
               variant={commentMode ? 'primary' : 'outline'}
               onClick={() => {
                 setCommentMode((v) => !v);
+                setTextEditMode(false);
                 setArmedItem(null);
                 setPendingComment(null);
               }}
@@ -772,6 +831,20 @@ export default function DocumentEditPage() {
           </div>
         }
       />
+
+      {textEditMode && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mb-4 flex items-start gap-2 rounded-xl border border-brand-500/30 bg-gradient-brand-soft px-4 py-3 text-sm text-fg"
+        >
+          <Edit3 className="mt-0.5 h-4 w-4 shrink-0 text-brand-400" />
+          <span>
+            Select text on a single line in the PDF. Change it in the sidebar;
+            the replacement stays in the same position.
+          </span>
+        </div>
+      )}
 
       <ProtectDialog
         documentId={id!}
@@ -818,6 +891,8 @@ export default function DocumentEditPage() {
                       defaultPhotoUrl={defaultPhotoUrl ?? null}
                       assetUrls={assetUrls}
                       isArmed={armedItem !== null}
+                      editTextMode={textEditMode}
+                      onTextEditSelection={addTextEdit}
                       onDrop={(e, p, w) => handleDrop(e, p, w)}
                       onCanvasClick={(e, p, w) => handleCanvasClick(e, p, w)}
                       onPlacementDragStart={(idx, offsetX, offsetY) => {
@@ -883,7 +958,11 @@ export default function DocumentEditPage() {
               armedItem={armedItem}
               defaults={defaults}
               onPaletteSearch={setPaletteSearch}
-              onArm={(it) => setArmedItem((cur) => (cur?.id === it.id ? null : it))}
+              onArm={(it) => {
+                if (!textEditMode) {
+                  setArmedItem((cur) => (cur?.id === it.id ? null : it));
+                }
+              }}
               onDisarm={() => setArmedItem(null)}
               documentId={id!}
               onAssetUploaded={(a, url) =>
@@ -891,6 +970,7 @@ export default function DocumentEditPage() {
               }
               onDefaultsChange={updateDefaults}
               onPaletteDragStart={(it) => {
+                if (textEditMode) return;
                 dragSourceRef.current = { kind: 'palette', item: it };
                 dragOffsetRef.current = { x: 0, y: 0 };
               }}
@@ -1135,13 +1215,16 @@ function FontControlsPanel({
   onChange: (changes: Partial<Placement>) => void;
   onDeselect: () => void;
 }) {
-  const isText = p.kind === 'text' || p.kind === 'number' || p.kind === 'date' || p.kind === 'time' || p.kind === 'initials';
+  const isText = p.kind === 'text' || p.kind === 'number' || p.kind === 'date' || p.kind === 'time' || p.kind === 'initials' || p.kind === 'text_edit';
+  const availableFonts = p.kind === 'text_edit'
+    ? FONT_FAMILIES.filter((f) => ['sans', 'serif', 'mono'].includes(f.category || ''))
+    : FONT_FAMILIES;
   return (
     <div>
       <div className="flex items-center justify-between mb-3">
         <div>
-          <h2 className="font-display text-lg font-semibold text-fg capitalize">
-            {p.kind} placement
+          <h2 className="font-display text-lg font-semibold text-fg">
+            {p.kind === 'text_edit' ? 'Replace text' : `${p.kind} placement`}
           </h2>
           <p className="text-xs text-fg-muted">
             {p.field_name ? `Field: ${p.field_name}` : `On page ${p.page + 1}`}
@@ -1165,6 +1248,30 @@ function FontControlsPanel({
         </p>
       ) : (
         <div className="space-y-4">
+          {p.kind === 'text_edit' && (
+            <div>
+              <label
+                htmlFor="document-text-replacement"
+                className="block text-xs font-medium text-fg-muted mb-1"
+              >
+                Replacement text
+              </label>
+              <textarea
+                id="document-text-replacement"
+                value={p.value ?? ''}
+                onChange={(e) => onChange({ value: e.target.value })}
+                maxLength={1000}
+                rows={3}
+                className="w-full rounded-lg border border-border bg-bg-elevated px-3 py-2 text-sm text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-400"
+              />
+              <p className="mt-2 text-xs text-fg-muted">
+                Selected: <span className="text-fg">{p.original_text || 'text'}</span>
+              </p>
+              <p className="mt-1 text-[11px] text-fg-subtle">
+                Keep it close to the original length. Text edits use standard PDF fonts.
+              </p>
+            </div>
+          )}
           {/* Font family — grouped by category so the new script/handwriting
               faces are easy to find next to the basic Helvetica/Times trio. */}
           <div>
@@ -1178,19 +1285,21 @@ function FontControlsPanel({
               }}
             >
               <optgroup label="Standard">
-                {FONT_FAMILIES.filter((f) =>
+                {availableFonts.filter((f) =>
                   ['sans', 'serif', 'mono'].includes(f.category || '')
                 ).map((f) => (
                   <option key={f.value} value={f.value}>{f.label}</option>
                 ))}
               </optgroup>
-              <optgroup label="Signing">
-                {FONT_FAMILIES.filter((f) =>
-                  ['script', 'calligraphy', 'handwriting', 'signature'].includes(f.category || '')
-                ).map((f) => (
-                  <option key={f.value} value={f.value}>{f.label}</option>
-                ))}
-              </optgroup>
+              {p.kind !== 'text_edit' && (
+                <optgroup label="Signing">
+                  {availableFonts.filter((f) =>
+                    ['script', 'calligraphy', 'handwriting', 'signature'].includes(f.category || '')
+                  ).map((f) => (
+                    <option key={f.value} value={f.value}>{f.label}</option>
+                  ))}
+                </optgroup>
+              )}
             </select>
             {/* Live preview using the user's actual value, in the chosen font.
                 Helps them see what the stamp will look like before committing. */}
@@ -1339,6 +1448,16 @@ interface PdfPageWithOverlayProps {
   assetUrls: Record<string, string>;
   selectedIdx: number | null;
   isArmed: boolean;
+  editTextMode: boolean;
+  onTextEditSelection: (
+    page: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    sourceText: string,
+    fontsize: number,
+  ) => void;
   onDrop: (
     e: React.DragEvent<HTMLDivElement>,
     page: number,
@@ -1373,6 +1492,8 @@ function PdfPageWithOverlay({
   assetUrls,
   selectedIdx,
   isArmed,
+  editTextMode,
+  onTextEditSelection,
   onDrop,
   onCanvasClick,
   onPlacementDragStart,
@@ -1393,6 +1514,65 @@ function PdfPageWithOverlay({
   const [pdfSize, setPdfSize] = useState({ width: RENDER_WIDTH_PX, height: RENDER_WIDTH_PX * 1.4 });
   const [rendered, setRendered] = useState({ width: RENDER_WIDTH_PX, height: RENDER_WIDTH_PX * 1.4 });
 
+  function handleTextSelection(e: React.MouseEvent<HTMLDivElement>) {
+    if (!editTextMode) return;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return;
+    const range = selection.getRangeAt(0);
+    const textLayer = wrapperRef.current?.querySelector(
+      '.react-pdf__Page__textContent'
+    );
+    if (!textLayer?.contains(range.commonAncestorContainer)) return;
+
+    const sourceText = selection.toString().replace(/\s+/g, ' ').trim();
+    if (!sourceText) return;
+    if (sourceText.length > 1000) {
+      toast.error('Select a shorter piece of text (up to 1,000 characters).');
+      selection.removeAllRanges();
+      return;
+    }
+
+    const rangeRects = Array.from(range.getClientRects()).filter(
+      (rect) => rect.width > 0 && rect.height > 0
+    );
+    if (rangeRects.length === 0) return;
+
+    // A single-line selection keeps the replacement aligned to the original
+    // text and avoids erasing unrelated content between selected paragraphs.
+    const lineTops: number[] = [];
+    for (const rect of rangeRects) {
+      if (!lineTops.some((top) => Math.abs(top - rect.top) < 3)) {
+        lineTops.push(rect.top);
+      }
+    }
+    if (lineTops.length > 1) {
+      toast.info('Select text on one line at a time.');
+      selection.removeAllRanges();
+      return;
+    }
+
+    const bounds = range.getBoundingClientRect();
+    const pageRect = e.currentTarget.getBoundingClientRect();
+    if (pageRect.width <= 0) return;
+    const scale = pdfSize.width / pageRect.width;
+    const padding = 0.75;
+    const x = Math.max(0, (bounds.left - pageRect.left) * scale - padding);
+    const y = Math.max(0, (bounds.top - pageRect.top) * scale - padding);
+    const width = Math.max(2, bounds.width * scale + padding * 2);
+    const height = Math.max(4, bounds.height * scale + padding * 2);
+    const fontsize = Math.max(6, Math.min(36, bounds.height * scale * 0.78));
+
+    onTextEditSelection(
+      pageNumber,
+      x,
+      y,
+      width,
+      height,
+      sourceText,
+      fontsize,
+    );
+  }
+
   // Placements on this page
   const pagePlacements = placements
     .map((p, idx) => ({ p, idx }))
@@ -1407,15 +1587,21 @@ function PdfPageWithOverlay({
           e.dataTransfer.dropEffect = 'copy';
         }}
         onClick={(e) => onCanvasClick(e, pageNumber, pdfSize.width)}
-        className="relative shadow-card"
+        onMouseUp={handleTextSelection}
+        className={cn(
+          'relative shadow-card',
+          editTextMode && 'document-text-edit-mode'
+        )}
         // Crosshair cursor when an item is armed OR in comment mode so the
         // user knows clicking here will drop something at the cursor.
-        style={isArmed || commentMode ? { cursor: 'crosshair' } : undefined}
+        style={isArmed || commentMode
+          ? { cursor: 'crosshair' }
+          : editTextMode ? { cursor: 'text' } : undefined}
       >
         <Page
           pageNumber={pageNumber + 1}
           width={RENDER_WIDTH_PX}
-          renderTextLayer={false}
+          renderTextLayer={editTextMode}
           renderAnnotationLayer={false}
           onLoadSuccess={(page) => {
             setPdfSize({ width: page.originalWidth, height: page.originalHeight });
@@ -1460,6 +1646,7 @@ function PdfPageWithOverlay({
               onDelete={() => onPlacementDelete(idx)}
               onValueChange={(v) => onPlacementValueChange(idx, v)}
               onClick={() => onPlacementClick(idx)}
+              editTextMode={editTextMode}
             />
           );
         })}
@@ -1518,6 +1705,7 @@ function OverlayBox({
   onDelete,
   onValueChange,
   onClick,
+  editTextMode,
 }: {
   placement: Placement;
   idx: number;
@@ -1535,11 +1723,14 @@ function OverlayBox({
   onDelete: () => void;
   onValueChange: (v: string) => void;
   onClick: () => void;
+  editTextMode: boolean;
 }) {
   // "Box" kinds occupy a rectangle, so the overlay is sized rather than
   // hugging its content, and the text-styling preview doesn't apply.
   const isImageKind =
     p.kind === 'signature' || p.kind === 'photo' || isAuthoringKind(p.kind);
+  const isContentEdit = p.kind === 'text_edit';
+  const isBoxKind = isImageKind || isContentEdit;
   const previewUrl =
     p.kind === 'signature' ? defaultSigUrl
     : p.kind === 'photo' ? defaultPhotoUrl
@@ -1553,7 +1744,7 @@ function OverlayBox({
 
   return (
     <div
-      draggable
+      draggable={!isContentEdit}
       onDragStart={(e) => {
         e.dataTransfer.effectAllowed = 'copyMove';
         e.dataTransfer.setData('text/plain', `placement-${idx}`);
@@ -1569,11 +1760,13 @@ function OverlayBox({
         position: 'absolute',
         left,
         top,
-        ...(isImageKind ? { width, height } : {}),
+        ...(isBoxKind ? { width, height } : {}),
         zIndex: isSelected ? 11 : 10,
+        ...(editTextMode ? { pointerEvents: 'none' as const } : {}),
       }}
       className={cn(
-        'group rounded-sm cursor-move flex items-center',
+        'group rounded-sm flex items-center',
+        isContentEdit ? 'cursor-text' : 'cursor-move',
         // Selected ⇒ solid brand outline always visible.
         // Otherwise: invisible by default, dashed gray on hover/focus.
         isSelected

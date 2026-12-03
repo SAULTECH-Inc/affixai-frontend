@@ -169,10 +169,10 @@ export default function AutoSignPage() {
                 <Button
                   variant="outline"
                   onClick={() => navigate(`/documents/${result.document_id}/edit`)}
-                  title="Open the placement editor to add or adjust fields"
+                  title="Replace selectable PDF text or adjust signing fields"
                 >
                   <Edit3 className="h-4 w-4" />
-                  Edit & adjust
+                  Edit document
                 </Button>
                 <Button onClick={downloadSigned}>
                   <Download className="h-4 w-4" />
