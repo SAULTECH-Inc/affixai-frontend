@@ -23,6 +23,8 @@ import {
   Check,
   PenLine,
   ExternalLink,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 
 const API_BASE =
@@ -76,6 +78,29 @@ const STATUS_TONE: Record<string, 'success' | 'warning' | 'danger' | 'neutral' |
   archived: 'neutral',
 };
 
+const DOCUMENTS_PER_PAGE = 10;
+
+function getPaginationPages(currentPage: number, pageCount: number) {
+  const pages = new Set<number>([1, pageCount]);
+  for (
+    let page = Math.max(1, currentPage - 1);
+    page <= Math.min(pageCount, currentPage + 1);
+    page += 1
+  ) {
+    pages.add(page);
+  }
+
+  const sortedPages = [...pages].sort((a, b) => a - b);
+  const items: Array<number | 'ellipsis'> = [];
+  sortedPages.forEach((page, index) => {
+    if (index > 0 && page - sortedPages[index - 1] > 1) {
+      items.push('ellipsis');
+    }
+    items.push(page);
+  });
+  return items;
+}
+
 function fmtSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -87,6 +112,8 @@ export default function DocumentsPage() {
   const [mainTab, setMainTab] = useState<'mine' | 'signed'>('mine');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('');
+  const [documentsPage, setDocumentsPage] = useState(1);
+  const [signedPage, setSignedPage] = useState(1);
   // Email modal state — which doc is being emailed (null = closed).
   const [emailDoc, setEmailDoc] = useState<Doc | null>(null);
   const [emailTo, setEmailTo] = useState('');
@@ -164,6 +191,25 @@ export default function DocumentsPage() {
     );
   }, [docs, search]);
 
+  const documentsPageCount = Math.ceil(filtered.length / DOCUMENTS_PER_PAGE);
+  const currentDocumentsPage = Math.min(
+    documentsPage,
+    Math.max(1, documentsPageCount)
+  );
+  const visibleDocuments = filtered.slice(
+    (currentDocumentsPage - 1) * DOCUMENTS_PER_PAGE,
+    currentDocumentsPage * DOCUMENTS_PER_PAGE
+  );
+
+  const signedPageCount = Math.ceil(
+    (signedDocs?.length ?? 0) / DOCUMENTS_PER_PAGE
+  );
+  const currentSignedPage = Math.min(signedPage, Math.max(1, signedPageCount));
+  const visibleSignedDocuments = (signedDocs ?? []).slice(
+    (currentSignedPage - 1) * DOCUMENTS_PER_PAGE,
+    currentSignedPage * DOCUMENTS_PER_PAGE
+  );
+
   const remove = useMutation({
     mutationFn: async (id: string) => api.delete(`/documents/${id}`),
     onSuccess: () => {
@@ -231,7 +277,11 @@ export default function DocumentsPage() {
         ] as const).map((t) => (
           <button
             key={t.id}
-            onClick={() => setMainTab(t.id)}
+            onClick={() => {
+              setMainTab(t.id);
+              setDocumentsPage(1);
+              setSignedPage(1);
+            }}
             className={cn(
               'px-4 py-2.5 text-sm font-medium border-b-2 -mb-px transition',
               mainTab === t.id
@@ -262,7 +312,7 @@ export default function DocumentsPage() {
               />
             ) : (
               <div className="space-y-2">
-                {signedDocs.map((d) => (
+                {visibleSignedDocuments.map((d) => (
                   <div
                     key={d.document_id}
                     className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3 p-3 rounded-xl border border-border bg-bg-inset hover:bg-bg-elevated transition"
@@ -318,6 +368,16 @@ export default function DocumentsPage() {
                 ))}
               </div>
             )}
+            {!signedLoading && (signedDocs?.length ?? 0) > DOCUMENTS_PER_PAGE && (
+              <Pagination
+                ariaLabel="Signed documents pages"
+                currentPage={currentSignedPage}
+                pageCount={signedPageCount}
+                totalCount={signedDocs?.length ?? 0}
+                itemLabel="signed documents"
+                onPageChange={setSignedPage}
+              />
+            )}
           </CardContent>
         </Card>
       )}
@@ -331,7 +391,10 @@ export default function DocumentsPage() {
               <Input
                 placeholder="Search by file name…"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setDocumentsPage(1);
+                }}
                 className="pl-9"
               />
             </div>
@@ -346,7 +409,10 @@ export default function DocumentsPage() {
                 return (
                   <button
                     key={s || 'all'}
-                    onClick={() => setStatusFilter(s)}
+                    onClick={() => {
+                      setStatusFilter(s);
+                      setDocumentsPage(1);
+                    }}
                     className={cn(
                       // shrink-0 + whitespace-nowrap ensures the chip doesn't
                       // shrink inside the horizontal scroll container.
@@ -403,7 +469,7 @@ export default function DocumentsPage() {
             />
           ) : (
             <div className="space-y-2">
-              {filtered.map((d) => (
+              {visibleDocuments.map((d) => (
                 <div
                   key={d.id}
                   className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3 p-3 rounded-xl border border-border bg-bg-inset hover:bg-bg-elevated transition"
@@ -491,6 +557,16 @@ export default function DocumentsPage() {
               ))}
             </div>
           )}
+          {!isLoading && filtered.length > DOCUMENTS_PER_PAGE && (
+            <Pagination
+              ariaLabel="Documents pages"
+              currentPage={currentDocumentsPage}
+              pageCount={documentsPageCount}
+              totalCount={filtered.length}
+              itemLabel="documents"
+              onPageChange={setDocumentsPage}
+            />
+          )}
         </CardContent>
       </Card>}
 
@@ -577,6 +653,83 @@ export default function DocumentsPage() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function Pagination({
+  ariaLabel,
+  currentPage,
+  pageCount,
+  totalCount,
+  itemLabel,
+  onPageChange,
+}: {
+  ariaLabel: string;
+  currentPage: number;
+  pageCount: number;
+  totalCount: number;
+  itemLabel: string;
+  onPageChange: (page: number) => void;
+}) {
+  const start = (currentPage - 1) * DOCUMENTS_PER_PAGE + 1;
+  const end = Math.min(currentPage * DOCUMENTS_PER_PAGE, totalCount);
+
+  return (
+    <div className="mt-4 pt-3 border-t border-border flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <p className="text-xs text-fg-muted" aria-live="polite">
+        Showing {start}–{end} of {totalCount} {itemLabel}
+      </p>
+      <nav
+        aria-label={ariaLabel}
+        className="flex items-center gap-1 sm:gap-1.5 flex-wrap"
+      >
+        <Button
+          variant="outline"
+          size="sm"
+          aria-label="Previous page"
+          disabled={currentPage <= 1}
+          onClick={() => onPageChange(currentPage - 1)}
+          className="px-2 sm:px-3"
+        >
+          <ChevronLeft className="h-4 w-4" />
+          <span className="hidden sm:inline">Previous</span>
+        </Button>
+        {getPaginationPages(currentPage, pageCount).map((page, index) =>
+          page === 'ellipsis' ? (
+            <span
+              key={`ellipsis-${index}`}
+              aria-hidden="true"
+              className="px-1 text-fg-subtle"
+            >
+              …
+            </span>
+          ) : (
+            <Button
+              key={page}
+              variant={page === currentPage ? 'primary' : 'outline'}
+              size="sm"
+              aria-label={`Page ${page}`}
+              aria-current={page === currentPage ? 'page' : undefined}
+              onClick={() => onPageChange(page)}
+              className="min-w-8 px-2"
+            >
+              {page}
+            </Button>
+          )
+        )}
+        <Button
+          variant="outline"
+          size="sm"
+          aria-label="Next page"
+          disabled={currentPage >= pageCount}
+          onClick={() => onPageChange(currentPage + 1)}
+          className="px-2 sm:px-3"
+        >
+          <span className="hidden sm:inline">Next</span>
+          <ChevronRight className="h-4 w-4" />
+        </Button>
+      </nav>
     </div>
   );
 }
