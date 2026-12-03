@@ -42,6 +42,8 @@ interface PdfEditorSession {
   content_html: string;
   original_file_name: string;
   saved_at: string | null;
+  layout_migrated?: boolean;
+  previous_draft_available?: boolean;
 }
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
@@ -550,6 +552,23 @@ function PdfEditorSession({ id }: { id: string }) {
     },
   });
 
+  const restorePreviousDraft = useMutation({
+    mutationFn: async () => {
+      const { data } = await api.get<PdfEditorSession>(`/documents/${id}/pdf-editor/previous`);
+      return data;
+    },
+    onSuccess: (data) => {
+      if (contentRef.current) contentRef.current.innerHTML = data.content_html;
+      setContentHtml(data.content_html);
+      setScannedPageImages([]);
+      setOcrProgress(null);
+      setOcrError(null);
+      setDirty(true);
+      toast.success('Previous draft restored. Saving your recovered version…');
+    },
+    onError: (error: any) => toast.error(errorMessage(error, 'Could not restore the previous draft.')),
+  });
+
   const makeScannedTextEditable = useCallback(async () => {
     if (scannedPageImages.length === 0 || ocrProgress) return;
     if (scannedPageImages.length > 20) {
@@ -816,6 +835,20 @@ function PdfEditorSession({ id }: { id: string }) {
               <FileText className="h-4 w-4" />Retry OCR
             </Button>
           )}
+        </div>
+      )}
+
+      {session.data.previous_draft_available && (
+        <div className="mb-4 flex flex-col gap-3 rounded-lg border border-brand-500/25 bg-brand-500/[0.06] p-4 sm:flex-row sm:items-center sm:justify-between" role="status" aria-live="polite">
+          <div className="flex min-w-0 items-start gap-3">
+            <Info className="mt-0.5 h-5 w-5 shrink-0 text-brand-400" />
+            <p className="text-sm leading-relaxed text-fg-muted">
+              We restored this older draft from the original PDF to keep its page layout. Your previous editable draft is still available to recover.
+            </p>
+          </div>
+          <Button variant="outline" className="shrink-0 self-start sm:self-center" onClick={() => restorePreviousDraft.mutate()} loading={restorePreviousDraft.isPending} disabled={restorePreviousDraft.isPending || saveDraft.isPending}>
+            <Undo2 className="h-4 w-4" />Restore previous draft
+          </Button>
         </div>
       )}
 
