@@ -61,10 +61,28 @@ function downloadBlob(blob: Blob, name: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-const TESSERACT_MODULE_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.esm.min.js';
+const TESSERACT_SCRIPT_URLS = [
+  'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.min.js',
+  'https://unpkg.com/tesseract.js@6.0.1/dist/tesseract.min.js',
+];
+
+interface OcrBox {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+}
+
+interface OcrLine {
+  text?: string;
+  bbox?: OcrBox;
+  words?: Array<{ text?: string }>;
+}
 
 interface OcrParagraph {
   text?: string;
+  bbox?: OcrBox;
+  lines?: OcrLine[];
 }
 
 interface OcrBlock {
@@ -86,9 +104,64 @@ interface TesseractModule {
   ) => Promise<OcrWorker>;
 }
 
-interface TesseractModuleExports {
-  default?: TesseractModule;
-  createWorker?: TesseractModule['createWorker'];
+interface ScannedPageImage {
+  src: string;
+  width: number;
+  height: number;
+  pageIndex: number;
+  pageWidth: number;
+  pageHeight: number;
+}
+
+declare global {
+  interface Window {
+    Tesseract?: TesseractModule;
+  }
+}
+
+let tesseractLoadPromise: Promise<TesseractModule> | null = null;
+
+function loadTesseract() {
+  if (window.Tesseract && typeof window.Tesseract.createWorker === 'function') {
+    return Promise.resolve(window.Tesseract);
+  }
+  if (tesseractLoadPromise) return tesseractLoadPromise;
+
+  const request = new Promise<TesseractModule>((resolve, reject) => {
+    let urlIndex = 0;
+    const loadNext = () => {
+      const url = TESSERACT_SCRIPT_URLS[urlIndex];
+      if (!url) {
+        reject(new Error('The OCR library could not be downloaded.'));
+        return;
+      }
+      const script = document.createElement('script');
+      script.src = url;
+      script.async = true;
+      script.onload = () => {
+        const module = window.Tesseract;
+        if (module && typeof module.createWorker === 'function') {
+          resolve(module);
+          return;
+        }
+        script.remove();
+        urlIndex += 1;
+        loadNext();
+      };
+      script.onerror = () => {
+        script.remove();
+        urlIndex += 1;
+        loadNext();
+      };
+      document.head.appendChild(script);
+    };
+    loadNext();
+  });
+
+  tesseractLoadPromise = request;
+  return request.finally(() => {
+    if (tesseractLoadPromise === request) tesseractLoadPromise = null;
+  });
 }
 
 function escapeHtml(value: string) {
@@ -97,52 +170,185 @@ function escapeHtml(value: string) {
   })[character] || character);
 }
 
-function ocrParagraphsToHtml(blocks: OcrBlock[] | undefined, fallbackText: string) {
-  const paragraphTexts = (blocks || [])
-    .flatMap((block) => block.paragraphs || [])
-    .map((paragraph) => (paragraph.text || '').replace(/\s+/g, ' ').trim())
-    .filter(Boolean);
-  const paragraphs = paragraphTexts.length
-    ? paragraphTexts
-    : fallbackText.split(/\n+/).map((line) => line.replace(/\s+/g, ' ').trim()).filter(Boolean);
-
-  return paragraphs.map((paragraph, index) => {
-    const escaped = escapeHtml(paragraph);
-    const isSectionHeading = paragraph.length <= 48 && /^(profile|summary|experience|work experience|education|skills|technical skills|certifications|projects|languages|interests|references)\b/i.test(paragraph);
-    const isTitle = index === 0 && paragraph.length <= 72 && paragraph.split(/\s+/).length <= 8;
-    if (isTitle) return `<h1>${escaped}</h1>`;
-    if (isSectionHeading) return `<h2>${escaped}</h2>`;
-    return `<p>${escaped}</p>`;
-  }).join('');
+function pointString(value: number) {
+  return Math.max(0, value).toFixed(2);
 }
 
-async function findScannedPageImages(html: string) {
+function formatPercent(value: number, total: number) {
+  return Math.max(0, Math.min(100, (value / Math.max(1, total)) * 100)).toFixed(4);
+}
+
+function inferPdfPageSize(width: number, height: number, wrapper: Element | null) {
+  const declaredWidth = Number(wrapper?.getAttribute('data-pdf-page-width'));
+  const declaredHeight = Number(wrapper?.getAttribute('data-pdf-page-height'));
+  if (declaredWidth > 0 && declaredHeight > 0) return { pageWidth: declaredWidth, pageHeight: declaredHeight };
+  const ratio = height / Math.max(1, width);
+  if (Math.abs(ratio - (841.89 / 595.28)) < 0.08) return { pageWidth: 595.28, pageHeight: 841.89 };
+  if (Math.abs(ratio - (792 / 612)) < 0.08) return { pageWidth: 612, pageHeight: 792 };
+  return { pageWidth: 612, pageHeight: 612 * ratio };
+}
+
+async function findScannedPageImages(html: string): Promise<ScannedPageImage[]> {
   const parsed = new DOMParser().parseFromString(html, 'text/html');
   const textLength = (parsed.body.textContent || '').replace(/\s/g, '').length;
-  if (textLength >= 80) return [];
+  const hasPositionedLayout = !!parsed.querySelector('[data-pdf-layout="positioned"]');
+  const explicitScans = Array.from(parsed.querySelectorAll<HTMLImageElement>('img[data-pdf-ocr="1"][src^="data:image/"]'));
+  const candidates = explicitScans.length
+    ? explicitScans
+    : !hasPositionedLayout && textLength < 80
+      ? Array.from(parsed.querySelectorAll<HTMLImageElement>('img[src^="data:image/"]'))
+          .filter((image) => (image.getAttribute('src') || '').length > 100_000)
+      : [];
+  const pages: ScannedPageImage[] = [];
 
-  const candidates = Array.from(parsed.querySelectorAll('img[src^="data:image/"]'))
-    .map((image) => image.getAttribute('src') || '')
-    .filter((source) => source.length > 100_000);
-  const pages: string[] = [];
-
-  for (const source of candidates) {
+  for (const [fallbackIndex, element] of candidates.entries()) {
+    const source = element.getAttribute('src') || '';
+    if (!source) continue;
     const image = new Image();
     image.src = source;
     try {
       await image.decode();
-      const aspect = image.naturalHeight / Math.max(1, image.naturalWidth);
-      if (image.naturalWidth >= 1400 && image.naturalHeight >= 1800 && aspect > 1.1 && aspect < 2.2) {
-        pages.push(source);
-      }
+      const width = image.naturalWidth;
+      const height = image.naturalHeight;
+      const aspect = height / Math.max(1, width);
+      const isPageImage = width >= 1000 && height >= 1200 && aspect > 0.35 && aspect < 2.2;
+      if (!isPageImage) continue;
+      const wrapper = element.closest('[data-pdf-page-index]');
+      const declaredIndex = Number(wrapper?.getAttribute('data-pdf-page-index'));
+      const { pageWidth, pageHeight } = inferPdfPageSize(width, height, wrapper);
+      pages.push({
+        src: source,
+        width,
+        height,
+        pageIndex: Number.isInteger(declaredIndex) && declaredIndex >= 0 ? declaredIndex : fallbackIndex,
+        pageWidth,
+        pageHeight,
+      });
     } catch {
-      // Ignore malformed/decorative images; the editor can still open the draft.
+      // Ignore malformed images; the editor can still open the original draft.
     }
   }
 
   return pages;
 }
 
+function collectOcrLines(blocks: OcrBlock[] | undefined) {
+  const lines = (blocks || []).flatMap((block) => (block.paragraphs || []).flatMap((paragraph) => {
+    if (paragraph.lines?.length) return paragraph.lines;
+    return paragraph.text && paragraph.bbox ? [{ text: paragraph.text, bbox: paragraph.bbox }] : [];
+  }));
+  return lines
+    .map((line) => ({
+      text: (line.text || line.words?.map((word) => word.text || '').join(' ') || '').replace(/\s+/g, ' ').trim(),
+      bbox: line.bbox,
+    }))
+    .filter((line): line is { text: string; bbox: OcrBox } => !!line.text && !!line.bbox)
+    .sort((a, b) => a.bbox.y0 - b.bbox.y0 || a.bbox.x0 - b.bbox.x0);
+}
+
+function createPixelSampler(image: HTMLImageElement) {
+  const canvas = document.createElement('canvas');
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  if (!context) return { background: () => '#ffffff', foreground: () => '#20252d' };
+  context.drawImage(image, 0, 0);
+  let pixels: Uint8ClampedArray | null = null;
+  try {
+    pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+  } catch {
+    return { background: () => '#ffffff', foreground: () => '#20252d' };
+  }
+
+  const pick = (box: OcrBox, kind: 'background' | 'foreground') => {
+    if (!pixels) return kind === 'background' ? '#ffffff' : '#20252d';
+    const x0 = Math.max(0, Math.floor(box.x0));
+    const y0 = Math.max(0, Math.floor(box.y0));
+    const x1 = Math.min(canvas.width - 1, Math.ceil(box.x1));
+    const y1 = Math.min(canvas.height - 1, Math.ceil(box.y1));
+    const samples: [number, number, number][] = [];
+    const stride = kind === 'foreground' ? Math.max(1, Math.floor((x1 - x0) / 36)) : Math.max(1, Math.floor((x1 - x0) / 24));
+    for (let y = Math.max(0, y0 - 4); y <= Math.min(canvas.height - 1, y1 + 4); y += Math.max(1, Math.floor((y1 - y0) / 5))) {
+      for (let x = Math.max(0, x0 - 4); x <= Math.min(canvas.width - 1, x1 + 4); x += stride) {
+        const inside = x >= x0 && x <= x1 && y >= y0 && y <= y1;
+        if ((kind === 'foreground' && !inside) || (kind === 'background' && inside)) continue;
+        const offset = (y * canvas.width + x) * 4;
+        const red = pixels[offset];
+        const green = pixels[offset + 1];
+        const blue = pixels[offset + 2];
+        const luminance = red * 0.299 + green * 0.587 + blue * 0.114;
+        if (kind === 'background' ? luminance < 135 : luminance > 175) continue;
+        samples.push([red, green, blue]);
+      }
+    }
+    if (!samples.length) return kind === 'background' ? '#ffffff' : '#20252d';
+    const average = (index: number) => Math.round(samples.reduce((sum, sample) => sum + sample[index], 0) / samples.length);
+    return '#' + [average(0), average(1), average(2)].map((channel) => channel.toString(16).padStart(2, '0')).join('');
+  };
+
+  return { background: (box: OcrBox) => pick(box, 'background'), foreground: (box: OcrBox) => pick(box, 'foreground') };
+}
+
+function ocrPageToHtml(page: ScannedPageImage, lines: Array<{ text: string; bbox: OcrBox }>, colors: ReturnType<typeof createPixelSampler>) {
+  const masks: string[] = [];
+  const texts: string[] = [];
+  for (const line of lines) {
+    const x0 = Math.max(0, line.bbox.x0 * page.pageWidth / page.width - 0.8);
+    const y0 = Math.max(0, line.bbox.y0 * page.pageHeight / page.height - 0.6);
+    const x1 = Math.min(page.pageWidth, line.bbox.x1 * page.pageWidth / page.width + 0.8);
+    const y1 = Math.min(page.pageHeight, line.bbox.y1 * page.pageHeight / page.height + 0.8);
+    const bg = colors.background(line.bbox);
+    const color = colors.foreground(line.bbox);
+    const size = Math.max(4, Math.min(72, (line.bbox.y1 - line.bbox.y0) * page.pageHeight / page.height * 0.82));
+    const font = 'Arial';
+    const bold = line.text.length < 60 && line.text === line.text.toUpperCase() && /[A-Z]/.test(line.text);
+    const bbox = [x0, y0, x1, y1].map(pointString).join(',');
+    const style = 'position:absolute;left:' + formatPercent(x0, page.pageWidth) + '%;top:' + formatPercent(y0, page.pageHeight) + '%;width:' + formatPercent(x1 - x0, page.pageWidth) + '%;height:' + formatPercent(y1 - y0, page.pageHeight) + '%;font-size:' + (size / page.pageWidth * 100).toFixed(4) + 'cqw;font-family:' + font + ';font-weight:' + (bold ? '700' : '400') + ';line-height:1;white-space:pre;overflow:hidden;color:' + color + ';background-color:' + bg + ';z-index:2';
+    masks.push('<span data-pdf-mask="1" data-pdf-page-index="' + page.pageIndex + '" data-pdf-bbox="' + bbox + '" data-pdf-bg="' + bg + '" style="position:absolute;left:' + formatPercent(x0, page.pageWidth) + '%;top:' + formatPercent(y0, page.pageHeight) + '%;width:' + formatPercent(x1 - x0, page.pageWidth) + '%;height:' + formatPercent(y1 - y0, page.pageHeight) + '%;background-color:' + bg + ';z-index:1"></span>');
+    texts.push('<span data-pdf-text="1" data-pdf-page-index="' + page.pageIndex + '" data-pdf-bbox="' + bbox + '" data-pdf-origin="' + pointString(x0) + ',' + pointString(Math.max(0, y1 - 1.2)) + '" data-pdf-size="' + size.toFixed(2) + '" data-pdf-color="' + color + '" data-pdf-bg="' + bg + '" data-pdf-font="Arial" data-pdf-bold="' + (bold ? '1' : '0') + '" data-pdf-italic="0" style="' + style + '">' + escapeHtml(line.text) + '</span>');
+  }
+
+  const background = '<img data-pdf-background="1" data-pdf-ocr="1" data-pdf-page-index="' + page.pageIndex + '" src="' + page.src + '" alt="" contenteditable="false" style="position:absolute;left:0;top:0;width:100%;height:100%;object-fit:fill;pointer-events:none;user-select:none;z-index:0" />';
+  const maskLayer = '<div data-pdf-mask-layer="1" contenteditable="false" style="position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;user-select:none;z-index:1">' + masks.join('') + '</div>';
+  const textLayer = '<div data-pdf-text-layer="1" style="position:absolute;left:0;top:0;width:100%;height:100%;z-index:2">' + texts.join('') + '</div>';
+  return '<div data-pdf-page-index="' + page.pageIndex + '" data-pdf-page-width="' + page.pageWidth + '" data-pdf-page-height="' + page.pageHeight + '" style="position:relative;width:100%;aspect-ratio:' + page.pageWidth + '/' + page.pageHeight + ';container-type:inline-size;overflow:hidden;background-color:#ffffff;margin-bottom:12px">' + background + maskLayer + textLayer + '</div>';
+}
+
+function replaceScannedPagesWithOcr(html: string, scannedPages: ScannedPageImage[], pageHtml: Map<number, string>) {
+  const parsed = new DOMParser().parseFromString(html, 'text/html');
+  const positionedRoot = parsed.querySelector('[data-pdf-layout="positioned"]');
+  if (positionedRoot) {
+    for (const page of scannedPages) {
+      const current = positionedRoot.querySelector('[data-pdf-page-index="' + page.pageIndex + '"]');
+      const next = pageHtml.get(page.pageIndex);
+      if (!current || !next) continue;
+      const replacement = new DOMParser().parseFromString(next, 'text/html').body.firstElementChild;
+      if (replacement) current.replaceWith(replacement);
+    }
+    return positionedRoot.outerHTML;
+  }
+  const pages = scannedPages.map((page) => pageHtml.get(page.pageIndex) || '').filter(Boolean);
+  return '<div data-pdf-layout="positioned" style="width:100%">' + pages.join('') + '</div>';
+}
+
+function fitPositionedText(root: HTMLElement) {
+  root.querySelectorAll<HTMLElement>('[data-pdf-text="1"]').forEach((text) => {
+    const page = text.closest<HTMLElement>('[data-pdf-page-index]');
+    if (!page || !text.clientWidth || !text.scrollWidth) return;
+    const pageWidth = Number(page.dataset.pdfPageWidth);
+    const baseFontPt = Number(text.dataset.pdfBaseSize || text.dataset.pdfSize);
+    if (!pageWidth || !baseFontPt) return;
+    const pageWidthPx = page.clientWidth;
+    const baseFontPx = baseFontPt * pageWidthPx / pageWidth;
+    text.style.fontSize = baseFontPx.toFixed(2) + 'px';
+    const fittedFontPx = text.scrollWidth > text.clientWidth + 1
+      ? baseFontPx * Math.max(0.24, text.clientWidth / text.scrollWidth * 0.98)
+      : baseFontPx;
+    if (fittedFontPx !== baseFontPx) text.style.fontSize = fittedFontPx.toFixed(2) + 'px';
+    text.dataset.pdfBaseSize = baseFontPt.toFixed(2);
+    text.dataset.pdfSize = (fittedFontPx * pageWidth / pageWidthPx).toFixed(2);
+  });
+}
 export default function PdfEditorPage() {
   const { id } = useParams<{ id: string }>();
   return id ? <PdfEditorSession key={id} id={id} /> : <PdfEditorUpload />;
@@ -279,7 +485,7 @@ function PdfEditorSession({ id }: { id: string }) {
   const [tableMenuOpen, setTableMenuOpen] = useState(false);
   const [tableRows, setTableRows] = useState(3);
   const [tableColumns, setTableColumns] = useState(3);
-  const [scannedPageImages, setScannedPageImages] = useState<string[]>([]);
+  const [scannedPageImages, setScannedPageImages] = useState<ScannedPageImage[]>([]);
   const [ocrProgress, setOcrProgress] = useState<{ value: number; message: string } | null>(null);
   const [ocrError, setOcrError] = useState<string | null>(null);
   const ocrAttemptedRef = useRef(false);
@@ -356,23 +562,14 @@ function PdfEditorSession({ id }: { id: string }) {
     setOcrProgress({ value: 0, message: 'Loading OCR engine…' });
     let worker: OcrWorker | undefined;
     try {
-      // The OCR worker and language model run in this browser tab. Only the
-      // pinned OCR library/model assets are fetched; page images stay local.
-      const imported = await import(/* @vite-ignore */ TESSERACT_MODULE_URL) as TesseractModuleExports;
-      // The pinned CDN ESM build exposes its CommonJS bundle as `default`.
-      // Normalize that shape while accepting named exports if the CDN format changes.
-      const tesseract = imported.default || imported as TesseractModule;
-      const createWorker = tesseract.createWorker || imported.createWorker;
-      if (typeof createWorker !== 'function') {
-        throw new Error('The OCR engine did not load correctly. Refresh the page and try again.');
-      }
-      worker = await createWorker('eng', 1, {
+      const tesseract = await loadTesseract();
+      worker = await tesseract.createWorker('eng', 1, {
         logger: (message) => {
           const status = message.status || 'Preparing OCR';
           const isRecognizing = status.toLowerCase().includes('recognizing text');
           const progress = isRecognizing ? Math.round(((completedPages + (message.progress || 0)) / scannedPageImages.length) * 100) : Math.round((completedPages / scannedPageImages.length) * 100);
           const label = isRecognizing
-            ? `Recognizing page ${completedPages + 1} of ${scannedPageImages.length}…`
+            ? 'Recognizing page ' + (completedPages + 1) + ' of ' + scannedPageImages.length + '…'
             : status.toLowerCase().includes('language')
               ? 'Loading English language data…'
               : status.toLowerCase().includes('core')
@@ -382,23 +579,30 @@ function PdfEditorSession({ id }: { id: string }) {
         },
       });
 
-      const pageHtml: string[] = [];
-      for (const image of scannedPageImages) {
-        const { data } = await worker.recognize(image, {}, { blocks: true });
-        const html = ocrParagraphsToHtml(data.blocks, data.text || '');
-        if (html) pageHtml.push(html);
+      const pageHtml = new Map<number, string>();
+      for (const page of scannedPageImages) {
+        const { data } = await worker.recognize(page.src, {}, { blocks: true });
+        const lines = collectOcrLines(data.blocks);
+        if (!lines.length) {
+          throw new Error('No text was recognized on page ' + (page.pageIndex + 1) + '.');
+        }
+        const image = new Image();
+        image.src = page.src;
+        await image.decode();
+        const colors = createPixelSampler(image);
+        pageHtml.set(page.pageIndex, ocrPageToHtml(page, lines, colors));
         completedPages += 1;
         setOcrProgress({
           value: Math.round((completedPages / scannedPageImages.length) * 100),
-          message: `Recognized page ${completedPages} of ${scannedPageImages.length}`,
+          message: 'Recognized page ' + completedPages + ' of ' + scannedPageImages.length,
         });
       }
 
-      if (pageHtml.length === 0) {
-        throw new Error('No editable text could be recognized in these scanned pages.');
-      }
-
-      const reconstructedHtml = pageHtml.join('<hr>');
+      const reconstructedHtml = replaceScannedPagesWithOcr(
+        contentRef.current?.innerHTML || session.data?.content_html || '',
+        scannedPageImages,
+        pageHtml,
+      );
       if (contentRef.current) contentRef.current.innerHTML = reconstructedHtml;
       setContentHtml(reconstructedHtml);
       setScannedPageImages([]);
@@ -406,15 +610,15 @@ function PdfEditorSession({ id }: { id: string }) {
       setOcrProgress(null);
       setOcrError(null);
       toast.success('Scanned text is editable now. Review the OCR result before exporting.');
-    } catch {
+    } catch (error) {
+      console.error('PDF editor OCR failed', error);
       setOcrProgress(null);
-      setOcrError('OCR could not start. Check your connection and retry; the original PDF and scanned pages are unchanged.');
-      toast.error('OCR could not start. Check your connection and retry.');
+      setOcrError('OCR could not load. Check your connection and retry; your original PDF is unchanged.');
+      toast.error('OCR could not load. Check your connection and retry.');
     } finally {
       await worker?.terminate().catch(() => undefined);
     }
-  }, [ocrProgress, scannedPageImages]);
-
+  }, [ocrProgress, scannedPageImages, session.data?.content_html]);
   useEffect(() => {
     if (!scannedPageImages.length || ocrAttemptedRef.current) return;
     ocrAttemptedRef.current = true;
@@ -577,7 +781,7 @@ function PdfEditorSession({ id }: { id: string }) {
       </div>
 
       {scannedPageImages.length > 0 && (
-        <div className="mb-4 flex flex-col gap-4 rounded-lg border border-brand-500/25 bg-brand-500/[0.06] p-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="mb-4 flex flex-col gap-4 rounded-lg border border-brand-500/25 bg-brand-500/[0.06] p-4 sm:flex-row sm:items-center sm:justify-between" role={ocrError ? 'alert' : 'status'} aria-live={ocrError ? 'assertive' : 'polite'}>
           <div className="flex min-w-0 items-start gap-3">
             <Info className="mt-0.5 h-5 w-5 shrink-0 text-brand-400" />
             <div className="min-w-0">
@@ -618,7 +822,7 @@ function PdfEditorSession({ id }: { id: string }) {
       <div className="mb-4 flex flex-col gap-3 rounded-lg border border-brand-500/20 bg-brand-500/[0.06] px-3 py-2.5 text-sm text-fg-muted sm:flex-row sm:items-center sm:justify-between">
         <div className="flex min-w-0 items-start gap-2.5">
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-brand-400" />
-          <p>Content and formatting are reconstructed into editable text, headings, lists, tables, and images. Edit or rearrange them as needed; page breaks and decorative styling may change as text reflows.</p>
+          <p>Original pages and columns stay in place while you edit. Longer text shrinks to fit its original line; the uploaded PDF remains unchanged.</p>
         </div>
         <Button variant="outline" size="sm" className="shrink-0 self-start sm:self-auto" onClick={() => downloadOriginal.mutate()} loading={downloadOriginal.isPending}>
           <FileDown className="h-4 w-4" />Download original
@@ -689,7 +893,7 @@ function PdfEditorSession({ id }: { id: string }) {
           <div className="mx-auto max-w-[850px] border border-black/10 bg-white shadow-sm">
             <div
               ref={contentRef}
-              className="pdf-editor-content min-h-[75vh] outline-none"
+              className={cn('pdf-editor-content min-h-[75vh] outline-none', contentHtml.includes('data-pdf-layout="positioned"') && 'pdf-editor-layout')}
               contentEditable={!ocrProgress}
               suppressContentEditableWarning
               role="textbox"
@@ -698,6 +902,7 @@ function PdfEditorSession({ id }: { id: string }) {
               aria-readonly={!!ocrProgress}
               spellCheck
               onInput={(event) => {
+                fitPositionedText(event.currentTarget);
                 const next = event.currentTarget.innerHTML;
                 setContentHtml(next);
                 setDirty(true);
@@ -712,7 +917,7 @@ function PdfEditorSession({ id }: { id: string }) {
           </div>
         </div>
       </Card>
-      <p className="mt-3 text-center text-xs text-fg-subtle">Drafts save automatically. Use Save &amp; download to create a new reflowed PDF.</p>
+      <p className="mt-3 text-center text-xs text-fg-subtle">Drafts save automatically. Use Save &amp; download to create a new PDF with your text edits applied to the original pages.</p>
     </div>
   );
 }
