@@ -61,6 +61,83 @@ function downloadBlob(blob: Blob, name: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const TESSERACT_MODULE_URL = 'https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/tesseract.esm.min.js';
+
+interface OcrParagraph {
+  text?: string;
+}
+
+interface OcrBlock {
+  paragraphs?: OcrParagraph[];
+}
+
+interface OcrWorker {
+  recognize: (image: string, options?: Record<string, unknown>, output?: { blocks?: boolean }) => Promise<{
+    data: { text?: string; blocks?: OcrBlock[] };
+  }>;
+  terminate: () => Promise<void>;
+}
+
+interface TesseractModule {
+  createWorker: (
+    languages: string,
+    oem: number,
+    options: { logger: (message: { status?: string; progress?: number }) => void },
+  ) => Promise<OcrWorker>;
+}
+
+function escapeHtml(value: string) {
+  return value.replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[character] || character);
+}
+
+function ocrParagraphsToHtml(blocks: OcrBlock[] | undefined, fallbackText: string) {
+  const paragraphTexts = (blocks || [])
+    .flatMap((block) => block.paragraphs || [])
+    .map((paragraph) => (paragraph.text || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+  const paragraphs = paragraphTexts.length
+    ? paragraphTexts
+    : fallbackText.split(/\n+/).map((line) => line.replace(/\s+/g, ' ').trim()).filter(Boolean);
+
+  return paragraphs.map((paragraph, index) => {
+    const escaped = escapeHtml(paragraph);
+    const isSectionHeading = paragraph.length <= 48 && /^(profile|summary|experience|work experience|education|skills|technical skills|certifications|projects|languages|interests|references)\b/i.test(paragraph);
+    const isTitle = index === 0 && paragraph.length <= 72 && paragraph.split(/\s+/).length <= 8;
+    if (isTitle) return `<h1>${escaped}</h1>`;
+    if (isSectionHeading) return `<h2>${escaped}</h2>`;
+    return `<p>${escaped}</p>`;
+  }).join('');
+}
+
+async function findScannedPageImages(html: string) {
+  const parsed = new DOMParser().parseFromString(html, 'text/html');
+  const textLength = (parsed.body.textContent || '').replace(/\s/g, '').length;
+  if (textLength >= 80) return [];
+
+  const candidates = Array.from(parsed.querySelectorAll('img[src^="data:image/"]'))
+    .map((image) => image.getAttribute('src') || '')
+    .filter((source) => source.length > 100_000);
+  const pages: string[] = [];
+
+  for (const source of candidates) {
+    const image = new Image();
+    image.src = source;
+    try {
+      await image.decode();
+      const aspect = image.naturalHeight / Math.max(1, image.naturalWidth);
+      if (image.naturalWidth >= 1400 && image.naturalHeight >= 1800 && aspect > 1.1 && aspect < 2.2) {
+        pages.push(source);
+      }
+    } catch {
+      // Ignore malformed/decorative images; the editor can still open the draft.
+    }
+  }
+
+  return pages;
+}
+
 export default function PdfEditorPage() {
   const { id } = useParams<{ id: string }>();
   return id ? <PdfEditorSession key={id} id={id} /> : <PdfEditorUpload />;
@@ -197,6 +274,8 @@ function PdfEditorSession({ id }: { id: string }) {
   const [tableMenuOpen, setTableMenuOpen] = useState(false);
   const [tableRows, setTableRows] = useState(3);
   const [tableColumns, setTableColumns] = useState(3);
+  const [scannedPageImages, setScannedPageImages] = useState<string[]>([]);
+  const [ocrProgress, setOcrProgress] = useState<{ value: number; message: string } | null>(null);
   const queryClient = useQueryClient();
 
   const session = useQuery({
@@ -215,6 +294,15 @@ function PdfEditorSession({ id }: { id: string }) {
     setDirty(false);
     initializedRef.current = true;
   }, [session.data]);
+
+  useEffect(() => {
+    if (!session.data?.content_html) return;
+    let active = true;
+    void findScannedPageImages(session.data.content_html).then((images) => {
+      if (active) setScannedPageImages(images);
+    });
+    return () => { active = false; };
+  }, [session.data?.content_html]);
 
   const saveRequest = useCallback((html: string) => {
     const request = saveQueueRef.current.catch(() => undefined).then(async () => {
@@ -248,6 +336,67 @@ function PdfEditorSession({ id }: { id: string }) {
       toast.error(errorMessage(error, 'Could not save this draft.'));
     },
   });
+
+  async function makeScannedTextEditable() {
+    if (scannedPageImages.length === 0 || ocrProgress) return;
+    if (scannedPageImages.length > 20) {
+      toast.error('Browser OCR supports up to 20 scanned pages at a time. Your original PDF is unchanged.');
+      return;
+    }
+
+    let completedPages = 0;
+    setOcrProgress({ value: 0, message: 'Loading OCR engine…' });
+    let worker: OcrWorker | undefined;
+    try {
+      // The OCR worker and language model run in this browser tab. Only the
+      // pinned OCR library/model assets are fetched; page images stay local.
+      const tesseract = await import(/* @vite-ignore */ TESSERACT_MODULE_URL) as TesseractModule;
+      worker = await tesseract.createWorker('eng', 1, {
+        logger: (message) => {
+          const status = message.status || 'Preparing OCR';
+          const isRecognizing = status.toLowerCase().includes('recognizing text');
+          const progress = isRecognizing ? Math.round(((completedPages + (message.progress || 0)) / scannedPageImages.length) * 100) : Math.round((completedPages / scannedPageImages.length) * 100);
+          const label = isRecognizing
+            ? `Recognizing page ${completedPages + 1} of ${scannedPageImages.length}…`
+            : status.toLowerCase().includes('language')
+              ? 'Loading English language data…'
+              : status.toLowerCase().includes('core')
+                ? 'Loading OCR engine…'
+                : 'Preparing OCR…';
+          setOcrProgress({ value: Math.min(99, progress), message: label });
+        },
+      });
+
+      const pageHtml: string[] = [];
+      for (const image of scannedPageImages) {
+        const { data } = await worker.recognize(image, {}, { blocks: true });
+        const html = ocrParagraphsToHtml(data.blocks, data.text || '');
+        if (html) pageHtml.push(html);
+        completedPages += 1;
+        setOcrProgress({
+          value: Math.round((completedPages / scannedPageImages.length) * 100),
+          message: `Recognized page ${completedPages} of ${scannedPageImages.length}`,
+        });
+      }
+
+      if (pageHtml.length === 0) {
+        throw new Error('No editable text could be recognized in these scanned pages.');
+      }
+
+      const reconstructedHtml = pageHtml.join('<hr>');
+      if (contentRef.current) contentRef.current.innerHTML = reconstructedHtml;
+      setContentHtml(reconstructedHtml);
+      setScannedPageImages([]);
+      setDirty(true);
+      setOcrProgress(null);
+      toast.success('Scanned text is editable now. Review the OCR result before exporting.');
+    } catch (error: any) {
+      setOcrProgress(null);
+      toast.error(error?.message || 'OCR could not start. Check your connection and try again; the page images are unchanged.');
+    } finally {
+      await worker?.terminate().catch(() => undefined);
+    }
+  }
 
   useEffect(() => {
     if (!dirty || !initializedRef.current) return;
@@ -314,6 +463,7 @@ function PdfEditorSession({ id }: { id: string }) {
   });
 
   function runCommand(command: string, value?: string) {
+    if (ocrProgress) return;
     contentRef.current?.focus();
     document.execCommand(command, false, value);
     if (contentRef.current) {
@@ -394,14 +544,47 @@ function PdfEditorSession({ id }: { id: string }) {
               {saveDraft.isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : dirty ? <Cloud className="h-3.5 w-3.5 text-amber-400" /> : <Check className="h-3.5 w-3.5 text-emerald-400" />}
               {statusLabel()}
             </div>
-            <Button variant="outline" onClick={() => { manualSaveRef.current = true; saveDraft.mutate(contentRef.current?.innerHTML || contentHtml); }} loading={saveDraft.isPending} disabled={!dirty || saveDraft.isPending}>
+            <Button variant="outline" onClick={() => { manualSaveRef.current = true; saveDraft.mutate(contentRef.current?.innerHTML || contentHtml); }} loading={saveDraft.isPending} disabled={!dirty || saveDraft.isPending || !!ocrProgress}>
               <Save className="h-4 w-4" />Save draft
             </Button>
-            <Button onClick={() => exportPdf.mutate()} loading={exportPdf.isPending} disabled={saveDraft.isPending}>
+            <Button onClick={() => exportPdf.mutate()} loading={exportPdf.isPending} disabled={saveDraft.isPending || !!ocrProgress}>
               <Download className="h-4 w-4" />Save &amp; download
             </Button>
         </div>
       </div>
+
+      {scannedPageImages.length > 0 && (
+        <div className="mb-4 flex flex-col gap-4 rounded-lg border border-brand-500/25 bg-brand-500/[0.06] p-4 sm:flex-row sm:items-center sm:justify-between" aria-live="polite">
+          <div className="flex min-w-0 items-start gap-3">
+            <Info className="mt-0.5 h-5 w-5 shrink-0 text-brand-400" />
+            <div className="min-w-0">
+              <p className="font-medium text-fg">These scanned pages are images, so their text is not editable yet.</p>
+              <p className="mt-1 text-sm leading-relaxed text-fg-muted">
+                Run OCR in this browser to turn the page images into editable text. Formatting may need review; your original PDF stays unchanged.
+              </p>
+              {ocrProgress && (
+                <div className="mt-3 max-w-xl" aria-label="OCR progress">
+                  <div className="mb-1.5 flex items-center justify-between gap-3 text-xs text-fg-muted">
+                    <span>{ocrProgress.message}</span><span className="tabular-nums">{ocrProgress.value}%</span>
+                  </div>
+                  <div
+                    className="h-1.5 overflow-hidden rounded-full bg-bg-elevated"
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={ocrProgress.value}
+                  >
+                    <div className="h-full rounded-full bg-brand-400 transition-[width]" style={{ width: `${ocrProgress.value}%` }} />
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+          <Button className="shrink-0 self-start sm:self-center" onClick={makeScannedTextEditable} loading={!!ocrProgress} disabled={saveDraft.isPending}>
+            <FileText className="h-4 w-4" />{ocrProgress ? 'Recognizing text…' : 'Make text editable'}
+          </Button>
+        </div>
+      )}
 
       <div className="mb-4 flex flex-col gap-3 rounded-lg border border-brand-500/20 bg-brand-500/[0.06] px-3 py-2.5 text-sm text-fg-muted sm:flex-row sm:items-center sm:justify-between">
         <div className="flex min-w-0 items-start gap-2.5">
@@ -414,7 +597,7 @@ function PdfEditorSession({ id }: { id: string }) {
       </div>
 
       <Card className="overflow-visible">
-        <div role="toolbar" aria-label="Document formatting" className="sticky top-0 z-20 flex flex-wrap items-center gap-1 border-b border-border bg-bg-surface/95 p-2 backdrop-blur supports-[backdrop-filter]:bg-bg-surface/85">
+        <div role="toolbar" aria-label="Document formatting" aria-busy={!!ocrProgress} className={cn('sticky top-0 z-20 flex flex-wrap items-center gap-1 border-b border-border bg-bg-surface/95 p-2 backdrop-blur supports-[backdrop-filter]:bg-bg-surface/85', ocrProgress && 'pointer-events-none opacity-60')}>
           <select
             aria-label="Text style"
             defaultValue=""
@@ -478,11 +661,12 @@ function PdfEditorSession({ id }: { id: string }) {
             <div
               ref={contentRef}
               className="pdf-editor-content min-h-[75vh] outline-none"
-              contentEditable
+              contentEditable={!ocrProgress}
               suppressContentEditableWarning
               role="textbox"
               aria-label="Editable PDF content"
               aria-multiline="true"
+              aria-readonly={!!ocrProgress}
               spellCheck
               onInput={(event) => {
                 const next = event.currentTarget.innerHTML;
