@@ -866,8 +866,8 @@ export default function DocumentEditPage() {
         </Card>
 
         {/* Desktop panel */}
-        <Card className="self-start hidden lg:block">
-          <CardContent>
+        <Card className="hidden self-start overflow-hidden lg:sticky lg:top-8 lg:flex lg:max-h-[calc(100dvh-8rem)] lg:flex-col">
+          <CardContent className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
             <EditPalettePanel
               selectedIdx={selectedIdx}
               placements={placements}
