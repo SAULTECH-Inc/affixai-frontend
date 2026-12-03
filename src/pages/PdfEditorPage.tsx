@@ -86,6 +86,11 @@ interface TesseractModule {
   ) => Promise<OcrWorker>;
 }
 
+interface TesseractModuleExports {
+  default?: TesseractModule;
+  createWorker?: TesseractModule['createWorker'];
+}
+
 function escapeHtml(value: string) {
   return value.replace(/[&<>"']/g, (character) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -276,6 +281,8 @@ function PdfEditorSession({ id }: { id: string }) {
   const [tableColumns, setTableColumns] = useState(3);
   const [scannedPageImages, setScannedPageImages] = useState<string[]>([]);
   const [ocrProgress, setOcrProgress] = useState<{ value: number; message: string } | null>(null);
+  const [ocrError, setOcrError] = useState<string | null>(null);
+  const ocrAttemptedRef = useRef(false);
   const queryClient = useQueryClient();
 
   const session = useQuery({
@@ -337,21 +344,29 @@ function PdfEditorSession({ id }: { id: string }) {
     },
   });
 
-  async function makeScannedTextEditable() {
+  const makeScannedTextEditable = useCallback(async () => {
     if (scannedPageImages.length === 0 || ocrProgress) return;
     if (scannedPageImages.length > 20) {
-      toast.error('Browser OCR supports up to 20 scanned pages at a time. Your original PDF is unchanged.');
+      setOcrError('This PDF has more than 20 scanned pages. Split it into smaller PDFs to make its text editable.');
       return;
     }
 
     let completedPages = 0;
+    setOcrError(null);
     setOcrProgress({ value: 0, message: 'Loading OCR engine…' });
     let worker: OcrWorker | undefined;
     try {
       // The OCR worker and language model run in this browser tab. Only the
       // pinned OCR library/model assets are fetched; page images stay local.
-      const tesseract = await import(/* @vite-ignore */ TESSERACT_MODULE_URL) as TesseractModule;
-      worker = await tesseract.createWorker('eng', 1, {
+      const imported = await import(/* @vite-ignore */ TESSERACT_MODULE_URL) as TesseractModuleExports;
+      // The pinned CDN ESM build exposes its CommonJS bundle as `default`.
+      // Normalize that shape while accepting named exports if the CDN format changes.
+      const tesseract = imported.default || imported as TesseractModule;
+      const createWorker = tesseract.createWorker || imported.createWorker;
+      if (typeof createWorker !== 'function') {
+        throw new Error('The OCR engine did not load correctly. Refresh the page and try again.');
+      }
+      worker = await createWorker('eng', 1, {
         logger: (message) => {
           const status = message.status || 'Preparing OCR';
           const isRecognizing = status.toLowerCase().includes('recognizing text');
@@ -389,14 +404,22 @@ function PdfEditorSession({ id }: { id: string }) {
       setScannedPageImages([]);
       setDirty(true);
       setOcrProgress(null);
+      setOcrError(null);
       toast.success('Scanned text is editable now. Review the OCR result before exporting.');
-    } catch (error: any) {
+    } catch {
       setOcrProgress(null);
-      toast.error(error?.message || 'OCR could not start. Check your connection and try again; the page images are unchanged.');
+      setOcrError('OCR could not start. Check your connection and retry; the original PDF and scanned pages are unchanged.');
+      toast.error('OCR could not start. Check your connection and retry.');
     } finally {
       await worker?.terminate().catch(() => undefined);
     }
-  }
+  }, [ocrProgress, scannedPageImages]);
+
+  useEffect(() => {
+    if (!scannedPageImages.length || ocrAttemptedRef.current) return;
+    ocrAttemptedRef.current = true;
+    void makeScannedTextEditable();
+  }, [makeScannedTextEditable, scannedPageImages]);
 
   useEffect(() => {
     if (!dirty || !initializedRef.current) return;
@@ -554,13 +577,17 @@ function PdfEditorSession({ id }: { id: string }) {
       </div>
 
       {scannedPageImages.length > 0 && (
-        <div className="mb-4 flex flex-col gap-4 rounded-lg border border-brand-500/25 bg-brand-500/[0.06] p-4 sm:flex-row sm:items-center sm:justify-between" aria-live="polite">
+        <div className="mb-4 flex flex-col gap-4 rounded-lg border border-brand-500/25 bg-brand-500/[0.06] p-4 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex min-w-0 items-start gap-3">
             <Info className="mt-0.5 h-5 w-5 shrink-0 text-brand-400" />
             <div className="min-w-0">
-              <p className="font-medium text-fg">These scanned pages are images, so their text is not editable yet.</p>
+              <p className="font-medium text-fg" aria-live="polite">
+                {ocrProgress ? 'Making scanned text editable…' : ocrError ? 'We could not make these pages editable.' : 'Scanned pages detected. Making text editable automatically…'}
+              </p>
               <p className="mt-1 text-sm leading-relaxed text-fg-muted">
-                Run OCR in this browser to turn the page images into editable text. Formatting may need review; your original PDF stays unchanged.
+                {ocrProgress
+                  ? 'OCR is running in this browser. The original PDF stays unchanged.'
+                  : ocrError || 'This may take a little while. Review the recognized text and formatting when it is ready.'}
               </p>
               {ocrProgress && (
                 <div className="mt-3 max-w-xl" aria-label="OCR progress">
@@ -580,9 +607,11 @@ function PdfEditorSession({ id }: { id: string }) {
               )}
             </div>
           </div>
-          <Button className="shrink-0 self-start sm:self-center" onClick={makeScannedTextEditable} loading={!!ocrProgress} disabled={saveDraft.isPending}>
-            <FileText className="h-4 w-4" />{ocrProgress ? 'Recognizing text…' : 'Make text editable'}
-          </Button>
+          {!ocrProgress && ocrError && scannedPageImages.length <= 20 && (
+            <Button className="shrink-0 self-start sm:self-center" onClick={makeScannedTextEditable} loading={saveDraft.isPending} disabled={saveDraft.isPending}>
+              <FileText className="h-4 w-4" />Retry OCR
+            </Button>
+          )}
         </div>
       )}
 
