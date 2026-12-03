@@ -68,6 +68,7 @@ interface DraggablePaletteItem {
   icon?: React.ReactNode;
   width: number;
   height: number;
+  shape_type?: Placement['shape_type'];
 }
 
 /**
@@ -104,6 +105,9 @@ function normalisePersistedPlacement(p: any): Placement {
       header: p.header ?? undefined,
       col_widths: p.col_widths ?? null,
       border_color: p.border_color ?? undefined,
+      fill_color: p.fill_color ?? null,
+      stroke_width: p.stroke_width ?? undefined,
+      shape_type: p.shape_type ?? undefined,
       align: p.align ?? undefined,
       keep_proportion: p.keep_proportion ?? undefined,
     };
@@ -269,6 +273,9 @@ export default function DocumentEditPage() {
       color: defaults.color,
       width: item.width,
       height: item.height,
+      ...(item.kind === 'table' ? { rows: [['Heading 1', 'Heading 2'], ['', '']] } : {}),
+      ...(item.kind === 'shape' ? { shape_type: item.shape_type ?? 'rectangle' } : {}),
+      ...(item.kind === 'line' || item.kind === 'shape' ? { stroke_width: 1.5 } : {}),
     };
   }
 
@@ -415,8 +422,8 @@ export default function DocumentEditPage() {
       const size = AUTHORING_DEFAULT_SIZE[kind];
       items.push({
         id: `ph.${kind}`,
-        label: { image: 'Image', link: 'Link', richtext: 'Text block', table: 'Table' }[
-          kind as 'image' | 'link' | 'richtext' | 'table'
+        label: { image: 'Image', link: 'Link', richtext: 'Text block', table: 'Table', line: 'Line', shape: 'Shape' }[
+          kind as 'image' | 'link' | 'richtext' | 'table' | 'line' | 'shape'
         ],
         kind,
         icon: AUTHORING_ICONS[kind],
@@ -1152,8 +1159,9 @@ function FontControlsPanel({
 
       {!isText ? (
         <p className="text-xs text-fg-muted p-3 rounded-xl bg-bg-inset border border-border">
-          Image placements use your default {p.kind}. Manage them on the
-          Signatures / Passport Photo pages.
+          {p.kind === 'signature' || p.kind === 'photo'
+            ? `Image placements use your default ${p.kind}. Manage them on the Signatures / Passport Photo pages.`
+            : 'Drag a corner handle to resize this document element.'}
         </p>
       ) : (
         <div className="space-y-4">

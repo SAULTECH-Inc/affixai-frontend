@@ -43,8 +43,16 @@ import { Input } from '@/components/ui/Input';
 import { Spinner } from '@/components/ui/Spinner';
 import { Sheet } from '@/components/ui/Sheet';
 import { PageHeader } from '@/components/layout/PageHeader';
+import {
+  AUTHORING_DEFAULT_SIZE,
+  AUTHORING_ICONS,
+  AuthoringInspector,
+  AuthoringPreview,
+  isAuthoringKind,
+} from '@/components/editor/ElementPanels';
 import { cn } from '@/lib/cn';
 import type {
+  DocumentAsset,
   Placement,
   PlacementKind,
   SegmentData,
@@ -119,6 +127,7 @@ interface DraggablePaletteItem {
   icon?: React.ReactNode;
   width: number;
   height: number;
+  shape_type?: Placement['shape_type'];
 }
 
 // ---- Font config (same as DocumentEditPage) --------------------------------
@@ -266,6 +275,9 @@ function buildPlacement(
     color: defaults.color,
     width: item.width,
     height: item.height,
+    ...(item.kind === 'table' ? { rows: [['Heading 1', 'Heading 2'], ['', '']] } : {}),
+    ...(item.kind === 'shape' ? { shape_type: item.shape_type ?? 'rectangle' } : {}),
+    ...(item.kind === 'line' || item.kind === 'shape' ? { stroke_width: 1.5 } : {}),
   };
 }
 
@@ -285,6 +297,10 @@ export default function ParticipantSignPage() {
   const [pdfUrl, setPdfUrl] = useState<string | null>(null);
   const [numPages, setNumPages] = useState(0);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
+  const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
+  const assetUrlsRef = useRef<Record<string, string>>({});
+  const requestedAssetIdsRef = useRef(new Set<string>());
+  const mountedRef = useRef(true);
 
   const [armedItem, setArmedItem] = useState<DraggablePaletteItem | null>(null);
   const [sheetOpen, setSheetOpen] = useState(false);
@@ -294,6 +310,41 @@ export default function ParticipantSignPage() {
     x: number;
     y: number;
   } | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      Object.values(assetUrlsRef.current).forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, []);
+
+  // Restore image previews for assets saved in the participant's draft.
+  useEffect(() => {
+    if (!id) return;
+    const assetIds = [...new Set(
+      placements
+        .filter((placement) => placement.kind === 'image' && placement.asset_id)
+        .map((placement) => placement.asset_id as string),
+    )];
+    for (const assetId of assetIds) {
+      if (requestedAssetIdsRef.current.has(assetId)) continue;
+      requestedAssetIdsRef.current.add(assetId);
+      api.get(`/documents/${id}/participant-assets/${assetId}`, { responseType: 'blob' })
+        .then(({ data }) => {
+          const objectUrl = URL.createObjectURL(data as Blob);
+          if (!mountedRef.current) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          assetUrlsRef.current[assetId] = objectUrl;
+          setAssetUrls((current) => ({ ...current, [assetId]: objectUrl }));
+        })
+        .catch(() => {
+          requestedAssetIdsRef.current.delete(assetId);
+        });
+    }
+  }, [id, placements]);
 
   const [defaults, setDefaults] = useState(() => {
     if (typeof window !== 'undefined') {
@@ -505,6 +556,10 @@ export default function ParticipantSignPage() {
       { id: 'ph.time', label: 'Time', kind: 'time', value: '', icon: <Clock className="h-3.5 w-3.5" />, width: 70, height: 18 },
       { id: 'ph.signature', label: 'Signature', kind: 'signature', icon: <PenTool className="h-3.5 w-3.5" />, width: 180, height: 40 },
       { id: 'ph.photo', label: 'Passport Photo', kind: 'photo', icon: <Camera className="h-3.5 w-3.5" />, width: 100, height: 130 },
+      { id: 'ph.image', label: 'Image', kind: 'image', icon: AUTHORING_ICONS.image, ...AUTHORING_DEFAULT_SIZE.image },
+      { id: 'ph.table', label: 'Table', kind: 'table', icon: AUTHORING_ICONS.table, ...AUTHORING_DEFAULT_SIZE.table },
+      { id: 'ph.line', label: 'Line', kind: 'line', icon: AUTHORING_ICONS.line, ...AUTHORING_DEFAULT_SIZE.line },
+      { id: 'ph.shape', label: 'Shape', kind: 'shape', icon: AUTHORING_ICONS.shape, ...AUTHORING_DEFAULT_SIZE.shape, shape_type: 'rectangle' },
     ];
 
     if (vaultSegments && vaultSchema) {
@@ -857,6 +912,7 @@ export default function ParticipantSignPage() {
                       placements={placements}
                       defaultSigUrl={defaultSigUrl ?? null}
                       defaultPhotoUrl={defaultPhotoUrl ?? null}
+                      assetUrls={assetUrls}
                       isArmed={armedItem !== null}
                       onDrop={(e, p, w) => handleDrop(e, p, w)}
                       onCanvasClick={(e, p, w) => handleCanvasClick(e, p, w)}
@@ -915,6 +971,12 @@ export default function ParticipantSignPage() {
               savedFieldCount={paletteItems.filter((item) => item.field_name).length}
               vaultLoadFailed={vaultSegmentsQuery.isError || vaultSchemaQuery.isError}
               panelTitle="Signing fields"
+              documentId={id!}
+              onAssetUploaded={(asset, objectUrl) => {
+                requestedAssetIdsRef.current.add(asset.asset_id);
+                assetUrlsRef.current[asset.asset_id] = objectUrl;
+                setAssetUrls((current) => ({ ...current, [asset.asset_id]: objectUrl }));
+              }}
               onPaletteSearch={setPaletteSearch}
               onArm={(it) => setArmedItem((cur) => (cur?.id === it.id ? null : it))}
               onDisarm={() => setArmedItem(null)}
@@ -965,6 +1027,12 @@ export default function ParticipantSignPage() {
           savedFieldCount={paletteItems.filter((item) => item.field_name).length}
           vaultLoadFailed={vaultSegmentsQuery.isError || vaultSchemaQuery.isError}
           panelTitle="Signing fields"
+          documentId={id!}
+          onAssetUploaded={(asset, objectUrl) => {
+            requestedAssetIdsRef.current.add(asset.asset_id);
+            assetUrlsRef.current[asset.asset_id] = objectUrl;
+            setAssetUrls((current) => ({ ...current, [asset.asset_id]: objectUrl }));
+          }}
           onPaletteSearch={setPaletteSearch}
           onArm={(it) => { setArmedItem((cur) => (cur?.id === it.id ? null : it)); setSheetOpen(false); }}
           onDisarm={() => setArmedItem(null)}
@@ -995,6 +1063,8 @@ interface PalettePanelProps {
   savedFieldCount?: number;
   vaultLoadFailed?: boolean;
   panelTitle?: string;
+  documentId: string;
+  onAssetUploaded: (asset: DocumentAsset, objectUrl: string) => void;
   onPaletteSearch: (v: string) => void;
   onArm: (it: DraggablePaletteItem) => void;
   onDisarm: () => void;
@@ -1016,6 +1086,8 @@ function PalettePanel({
   savedFieldCount = 0,
   vaultLoadFailed = false,
   panelTitle = 'Fields',
+  documentId,
+  onAssetUploaded,
   onPaletteSearch,
   onArm,
   onDisarm,
@@ -1026,12 +1098,29 @@ function PalettePanel({
   onPlacementChange,
 }: PalettePanelProps) {
   if (selectedIdx !== null && placements[selectedIdx]) {
+    const selected = placements[selectedIdx];
     return (
-      <FontControlsPanel
-        placement={placements[selectedIdx]}
-        onChange={onPlacementChange}
-        onDeselect={onDeselect}
-      />
+      <>
+        {isAuthoringKind(selected.kind) && (
+          <div className="mb-4 pb-4 border-b border-border">
+            <h2 className="font-display text-base font-semibold text-fg mb-3 capitalize">
+              {selected.kind === 'shape' ? 'Shape' : selected.kind}
+            </h2>
+            <AuthoringInspector
+              placement={selected}
+              documentId={documentId}
+              assetUploadPath={`/documents/${documentId}/participant-assets`}
+              onChange={onPlacementChange}
+              onAssetUploaded={onAssetUploaded}
+            />
+          </div>
+        )}
+        <FontControlsPanel
+          placement={selected}
+          onChange={onPlacementChange}
+          onDeselect={onDeselect}
+        />
+      </>
     );
   }
   return (
@@ -1170,7 +1259,9 @@ function FontControlsPanel({
       {!isText ? (
         <div className="space-y-3">
           <p className="text-xs text-fg-muted p-3 rounded-xl bg-bg-inset border border-border">
-            Image placements use your saved {p.kind}. Drag the corner handle or enter a size below.
+            {p.kind === 'signature' || p.kind === 'photo'
+              ? `Image placements use your saved ${p.kind}. Drag a corner handle or enter a size below.`
+              : 'Drag a corner handle or enter a size below to adjust this document element.'}
           </p>
           <div className="grid grid-cols-2 gap-3">
             <div>
@@ -1471,6 +1562,7 @@ interface PdfPageWithOverlayProps {
   placements: Placement[];
   defaultSigUrl: string | null;
   defaultPhotoUrl: string | null;
+  assetUrls: Record<string, string>;
   selectedIdx: number | null;
   isArmed: boolean;
   onDrop: (e: React.DragEvent<HTMLDivElement>, page: number, pdfPageWidth: number) => void;
@@ -1495,6 +1587,7 @@ function PdfPageWithOverlay({
   placements,
   defaultSigUrl,
   defaultPhotoUrl,
+  assetUrls,
   selectedIdx,
   isArmed,
   onDrop,
@@ -1570,6 +1663,7 @@ function PdfPageWithOverlay({
               isSelected={selectedIdx === idx}
               defaultSigUrl={defaultSigUrl}
               defaultPhotoUrl={defaultPhotoUrl}
+              assetUrls={assetUrls}
               onDragStart={(ox, oy) => onPlacementDragStart(idx, ox, oy)}
               onDragEnd={onPlacementDragEnd}
               onDelete={() => onPlacementDelete(idx)}
@@ -1626,6 +1720,7 @@ function OverlayBox({
   isSelected,
   defaultSigUrl,
   defaultPhotoUrl,
+  assetUrls,
   onDragStart,
   onDragEnd,
   onDelete,
@@ -1644,6 +1739,7 @@ function OverlayBox({
   isSelected: boolean;
   defaultSigUrl: string | null;
   defaultPhotoUrl: string | null;
+  assetUrls: Record<string, string>;
   onDragStart: (offsetX: number, offsetY: number) => void;
   onDragEnd: () => void;
   onDelete: () => void;
@@ -1651,7 +1747,7 @@ function OverlayBox({
   onClick: () => void;
   onResize: (changes: Partial<Placement>) => void;
 }) {
-  const isImageKind = p.kind === 'signature' || p.kind === 'photo';
+  const isImageKind = p.kind === 'signature' || p.kind === 'photo' || isAuthoringKind(p.kind);
   const previewUrl =
     p.kind === 'signature' ? defaultSigUrl
     : p.kind === 'photo' ? defaultPhotoUrl
@@ -1834,6 +1930,9 @@ function OverlayBox({
           ) : (
             <span className="text-danger italic">No photo saved</span>
           )
+        )}
+        {isAuthoringKind(p.kind) && (
+          <AuthoringPreview placement={p} assetUrls={assetUrls} />
         )}
         {!isImageKind && (
           isEditable ? (
